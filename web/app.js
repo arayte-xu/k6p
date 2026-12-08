@@ -1,0 +1,743 @@
+/* k6p 控制台：零依赖单页应用。
+ * 刻意不引入前端框架与 CDN，内网压测环境通常拿不到外网资源。
+ */
+
+const app = document.getElementById('app');
+const nav = document.getElementById('nav');
+const healthEl = document.getElementById('health');
+
+const state = {
+  view: 'dash',
+  scenarios: [],
+  runs: [],
+  agents: [],
+  current: null,      // 当前执行详情
+  series: [],         // 实时曲线数据点
+  es: null,           // EventSource
+};
+
+/* ------------------------------------------------------------------ 基础 */
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = { raw: text }; }
+  if (!res.ok) {
+    const msg = (data && (data.error || data.message)) || res.status + ' ' + res.statusText;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function toast(msg, isError = false) {
+  const el = document.createElement('div');
+  el.className = 'toast' + (isError ? ' error' : '');
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+function fmt(n, digits = 0) {
+  if (n == null || isNaN(n)) return '-';
+  return Number(n).toLocaleString('zh-CN', { maximumFractionDigits: digits });
+}
+
+function fmtMs(n) {
+  if (!n) return '0';
+  return n >= 1000 ? (n / 1000).toFixed(2) + 's' : Math.round(n) + 'ms';
+}
+
+function timeAgo(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  const s = (Date.now() - d.getTime()) / 1000;
+  if (s < 60) return Math.floor(s) + ' 秒前';
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+  return Math.floor(s / 86400) + ' 天前';
+}
+
+function statusTag(s) {
+  const map = {
+    pass: 'pass', fail: 'fail', doubtful: 'doubtful',
+    completed: 'pass', running: '', queued: '', pending: '',
+    failed: 'fail', aborted: 'fail', sync_failed: 'fail',
+  };
+  return `<span class="tag ${map[s] || ''}">${esc(s || '-')}</span>`;
+}
+
+function conclusionText(c) {
+  return { pass: '达标', fail: '未达标', doubtful: '结论存疑' }[c] || (c || '-');
+}
+
+/* ------------------------------------------------------------------ 路由 */
+
+function parseHash() {
+  const raw = (location.hash || '#/dash').slice(2);
+  const [view, id] = raw.split('/');
+  return { view: view || 'dash', id };
+}
+
+function navigate(hash) {
+  location.hash = hash;
+}
+
+window.addEventListener('hashchange', () => {
+  const { view, id } = parseHash();
+  state.view = view;
+  [...nav.children].forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  route(view, id);
+});
+
+nav.addEventListener('click', e => {
+  const b = e.target.closest('button[data-view]');
+  if (b) navigate('#/' + b.dataset.view);
+});
+
+async function route(view, id) {
+  closeStream();
+  if (view === 'dash') return renderDash();
+  if (view === 'scenarios') return renderScenarios();
+  if (view === 'scenario') return renderScenarioEditor(id);
+  if (view === 'runs') return renderRuns();
+  if (view === 'run') return renderRunDetail(id);
+  if (view === 'agents') return renderAgents();
+  renderDash();
+}
+
+/* ------------------------------------------------------------------ 概览 */
+
+async function renderDash() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  let stats = {}, runs = [];
+  try {
+    [stats, runs] = await Promise.all([api('/api/v1/stats'), api('/api/v1/runs')]);
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+
+  app.innerHTML = `
+    <div class="grid cols-4" style="margin-bottom:16px">
+      <div class="card"><h3>场景</h3><div class="kpi">${fmt(stats.scenarios)}</div></div>
+      <div class="card"><h3>执行总数</h3><div class="kpi">${fmt(stats.runs)}</div></div>
+      <div class="card"><h3>达标 / 未达标</h3><div class="kpi">${fmt(stats.passed)}<small>/ ${fmt(stats.failed)}</small></div></div>
+      <div class="card"><h3>正在运行</h3><div class="kpi">${fmt(stats.activeRuns)}</div></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">最近执行</h3>
+        <button class="btn" id="new-scenario">新建场景</button>
+      </div>
+      ${runs.length === 0 ? `<div class="muted">还没有执行记录。先建一个场景，再发起压测。</div>` : `
+      <table>
+        <thead><tr><th>场景</th><th>状态</th><th>结论</th><th>分片</th><th>开始</th></tr></thead>
+        <tbody>
+          ${runs.slice(0, 10).map(r => `
+            <tr>
+              <td><a href="#/run/${esc(r.ID)}">${esc(r.ScenarioName || r.ScenarioID)}</a></td>
+              <td>${statusTag(r.Status)}</td>
+              <td>${conclusionText(r.Conclusion)}</td>
+              <td class="num">${fmt(r.AgentCount)}</td>
+              <td class="muted">${timeAgo(r.CreatedAt)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>
+  `;
+  document.getElementById('new-scenario').onclick = () => navigate('#/scenario/new');
+}
+
+/* ------------------------------------------------------------------ 场景 */
+
+async function renderScenarios() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  try {
+    state.scenarios = await api('/api/v1/scenarios');
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+
+  app.innerHTML = `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">场景列表</h3>
+        <button class="btn primary" id="create">新建场景</button>
+      </div>
+      ${state.scenarios.length === 0 ? `<div class="muted">还没有场景。</div>` : `
+      <table>
+        <thead><tr><th>名称</th><th>负载模型</th><th>步骤</th><th>版本</th><th>更新</th><th></th></tr></thead>
+        <tbody>
+          ${state.scenarios.map(s => `
+            <tr>
+              <td><a href="#/scenario/${esc(s.ID)}">${esc(s.Name)}</a></td>
+              <td class="mono">${esc(s.Spec?.load?.model || '-')}</td>
+              <td class="num">${(s.Spec?.flow || []).length}</td>
+              <td class="num">v${s.SpecVersion}</td>
+              <td class="muted">${timeAgo(s.UpdatedAt)}</td>
+              <td><button class="btn run" data-id="${esc(s.ID)}">发起</button></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>
+  `;
+
+  document.getElementById('create').onclick = () => navigate('#/scenario/new');
+  app.querySelectorAll('button.run').forEach(b => {
+    b.onclick = () => startRunDialog(b.dataset.id);
+  });
+}
+
+const DEFAULT_SPEC = {
+  version: 1,
+  name: "示例：登录后下单",
+  mode: "load",
+  target: { baseUrl: "https://api.example.com", env: "staging" },
+  load: {
+    model: "constant-arrival-rate",
+    rate: 50,
+    timeUnit: "1s",
+    duration: "2m",
+    preAllocatedVUs: 20,
+    maxVUs: 200
+  },
+  flow: [
+    {
+      id: "login",
+      method: "POST",
+      path: "/api/login",
+      body: { username: "demo", password: "demo" },
+      extract: [{ var: "token", from: "json", expr: "$.data.token" }],
+      checks: [{ name: "login 200", expr: "r.status === 200" }]
+    },
+    {
+      id: "create-order",
+      method: "POST",
+      path: "/api/order",
+      headers: { Authorization: "Bearer ${token}" },
+      body: { sku: "sku-001", qty: 1 },
+      checks: [{ name: "order ok", expr: "r.status >= 200 && r.status < 300" }]
+    }
+  ],
+  slo: { p95: 800, errorRate: 0.01 }
+};
+
+async function renderScenarioEditor(id) {
+  let scenario = null;
+  if (id !== 'new') {
+    try {
+      scenario = await api('/api/v1/scenarios/' + encodeURIComponent(id));
+    } catch (e) {
+      app.innerHTML = `<div class="card">场景不存在：${esc(e.message)}</div>`;
+      return;
+    }
+  }
+
+  const spec = scenario ? scenario.Spec : DEFAULT_SPEC;
+  const name = scenario ? scenario.Name : '';
+
+  app.innerHTML = `
+    <div class="grid cols-2">
+      <div class="card">
+        <h3>${scenario ? '编辑场景' : '新建场景'}</h3>
+        <div class="field">
+          <label>名称</label>
+          <input id="name" value="${esc(name)}" placeholder="例如 订单主链路">
+        </div>
+        <div class="field">
+          <label>TestSpec（JSON）</label>
+          <textarea id="spec">${esc(JSON.stringify(spec, null, 2))}</textarea>
+        </div>
+        <div class="row">
+          <button class="btn" id="validate">校验</button>
+          <button class="btn primary" id="save">保存</button>
+          ${scenario ? `<button class="btn" id="compile">看编译产物</button>` : ''}
+          ${scenario ? `<button class="btn danger" id="del">删除</button>` : ''}
+        </div>
+        <div id="hint" class="muted" style="margin-top:10px"></div>
+      </div>
+      <div class="card">
+        <h3>编译预览</h3>
+        <div id="preview" class="muted">点「校验」或「看编译产物」后，这里会显示生成的 k6 脚本。</div>
+      </div>
+    </div>
+  `;
+
+  const hint = document.getElementById('hint');
+  const preview = document.getElementById('preview');
+
+  const readForm = () => {
+    const raw = document.getElementById('spec').value;
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      throw new Error('JSON 解析失败：' + e.message);
+    }
+    return { name: document.getElementById('name').value.trim(), spec: parsed };
+  };
+
+  document.getElementById('validate').onclick = async () => {
+    hint.textContent = '';
+    try {
+      const body = readForm();
+      const res = await api('/api/v1/validate', { method: 'POST', body: JSON.stringify(body.spec) });
+      if (!res.valid) throw new Error(res.error);
+      hint.innerHTML = `<span class="tag pass">校验通过</span> 预计 ${fmt(res.totalVus)} VUs / ${fmt(res.totalRps)} RPS`;
+      preview.textContent = res.script;
+    } catch (e) {
+      hint.innerHTML = `<span class="tag fail">校验失败</span> ${esc(e.message)}`;
+    }
+  };
+
+  document.getElementById('save').onclick = async () => {
+    try {
+      const body = readForm();
+      if (scenario) {
+        const up = await api('/api/v1/scenarios/' + scenario.ID, {
+          method: 'PUT',
+          body: JSON.stringify({ name: body.name, spec: body.spec }),
+        });
+        toast('已保存 v' + up.SpecVersion);
+        navigate('#/scenario/' + up.ID);
+      } else {
+        const created = await api('/api/v1/scenarios', {
+          method: 'POST',
+          body: JSON.stringify({ name: body.name, spec: body.spec }),
+        });
+        toast('场景已创建');
+        navigate('#/scenario/' + created.ID);
+      }
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  if (scenario) {
+    document.getElementById('compile').onclick = async () => {
+      try {
+        const r = await api('/api/v1/scenarios/' + scenario.ID + '/compile', { method: 'POST' });
+        preview.textContent = r.script;
+        hint.innerHTML = `<span class="tag">sha256 ${esc(r.hash.slice(0, 12))}</span>`;
+      } catch (e) {
+        hint.innerHTML = `<span class="tag fail">编译失败</span> ${esc(e.message)}`;
+      }
+    };
+    document.getElementById('del').onclick = async () => {
+      if (!confirm('删除后不可恢复，历史执行会保留。确认删除？')) return;
+      try {
+        await api('/api/v1/scenarios/' + scenario.ID, { method: 'DELETE' });
+        toast('已删除');
+        navigate('#/scenarios');
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+  }
+}
+
+/* ------------------------------------------------------------------ 发起 */
+
+async function startRunDialog(scenarioId) {
+  const shards = prompt('分片数（本机多进程并发，建议 2~4）：', '2');
+  if (shards === null) return;
+  const baseUrl = prompt('目标地址（留空则用环境变量 K6P_BASE_URL）：', '');
+  if (baseUrl === null) return;
+
+  try {
+    const run = await api('/api/v1/runs', {
+      method: 'POST',
+      body: JSON.stringify({
+        scenarioId,
+        shards: parseInt(shards, 10) || 1,
+        baseUrl: baseUrl.trim(),
+        triggeredBy: 'console',
+      }),
+    });
+    toast('已发起 ' + run.ID.slice(0, 8));
+    navigate('#/run/' + run.ID);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+/* ------------------------------------------------------------------ 执行 */
+
+async function renderRuns() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  try {
+    state.runs = await api('/api/v1/runs');
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+
+  app.innerHTML = `
+    <div class="card">
+      <h3>执行记录</h3>
+      ${state.runs.length === 0 ? `<div class="muted">还没有执行。</div>` : `
+      <table>
+        <thead><tr><th>ID</th><th>场景</th><th>状态</th><th>结论</th><th>VUs</th><th>RPS</th><th>开始</th></tr></thead>
+        <tbody>
+          ${state.runs.map(r => `
+            <tr>
+              <td class="mono"><a href="#/run/${esc(r.ID)}">${esc(r.ID.slice(0, 10))}</a></td>
+              <td>${esc(r.ScenarioName)}</td>
+              <td>${statusTag(r.Status)}</td>
+              <td>${conclusionText(r.Conclusion)}</td>
+              <td class="num">${fmt(r.PlannedVUs)}</td>
+              <td class="num">${fmt(r.PlannedRPS)}</td>
+              <td class="muted">${timeAgo(r.CreatedAt)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>
+  `;
+}
+
+async function renderRunDetail(id) {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  let data;
+  try {
+    data = await api('/api/v1/runs/' + encodeURIComponent(id));
+  } catch (e) {
+    app.innerHTML = `<div class="card">执行不存在：${esc(e.message)}</div>`;
+    return;
+  }
+
+  state.current = data.run;
+  state.series = [];
+
+  app.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <div>
+        <div style="font-size:16px;font-weight:600">${esc(data.run.ScenarioName)}</div>
+        <div class="muted mono" style="font-size:12px">${esc(data.run.ID)}</div>
+      </div>
+      <div class="row">
+        <span id="run-status">${statusTag(data.run.Status)}</span>
+        <button class="btn danger" id="stop">停止</button>
+      </div>
+    </div>
+
+    <div class="grid cols-4" style="margin-bottom:16px">
+      <div class="card"><h3>RPS</h3><div class="kpi" id="kpi-rps">-</div></div>
+      <div class="card"><h3>VUs</h3><div class="kpi" id="kpi-vus">-</div></div>
+      <div class="card"><h3>p95</h3><div class="kpi" id="kpi-p95">-</div></div>
+      <div class="card"><h3>错误率</h3><div class="kpi" id="kpi-err">-</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px">
+      <h3>实时曲线</h3>
+      <canvas id="chart" width="1200" height="180"></canvas>
+      <div class="muted" style="font-size:12px;margin-top:6px">蓝线 RPS，红虚线 p95(ms)</div>
+    </div>
+
+    <div class="grid cols-2">
+      <div class="card">
+        <h3>分片</h3>
+        <table id="shards"><thead><tr><th>#</th><th>目标</th><th>状态</th><th>退出码</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="card">
+        <h3>事件</h3>
+        <div class="log" id="events"><div class="muted">暂无事件</div></div>
+      </div>
+    </div>
+
+    <div id="report" style="margin-top:16px"></div>
+  `;
+
+  renderShards(data.shards || []);
+  renderEvents(data.insights || []);
+
+  document.getElementById('stop').onclick = async () => {
+    if (!confirm('确认停止本次压测？')) return;
+    try {
+      await api('/api/v1/runs/' + data.run.ID + '/stop', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'graceful' }),
+      });
+      toast('已发送停止指令');
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  // 终态直接出报告，否则连 SSE 看实时
+  if (['completed', 'failed', 'aborted', 'sync_failed', 'orphaned'].includes(data.run.Status)) {
+    loadReport(data.run.ID);
+  } else {
+    connectStream(data.run.ID);
+  }
+}
+
+function renderShards(shards) {
+  const tbody = document.querySelector('#shards tbody');
+  if (!tbody) return;
+  tbody.innerHTML = shards.map(s => `
+    <tr>
+      <td class="num">${s.Seq}</td>
+      <td class="mono" style="font-size:12px">${esc(s.Target || s.Segment || '-')}</td>
+      <td>${statusTag(s.Status)}</td>
+      <td class="num">${s.ExitCode}</td>
+    </tr>`).join('') || `<tr><td colspan="4" class="muted">无分片</td></tr>`;
+}
+
+function renderEvents(insights) {
+  const box = document.getElementById('events');
+  if (!box) return;
+  if (!insights.length) {
+    box.innerHTML = `<div class="muted">暂无事件</div>`;
+    return;
+  }
+  box.innerHTML = insights.map(i => `
+    <div><span class="tag ${i.Severity === 'error' ? 'fail' : 'doubtful'}">${esc(i.Type)}</span>
+    ${esc(i.Title)}<div class="muted">${esc(i.Detail)}</div></div>`).join('');
+}
+
+function connectStream(runId) {
+  closeStream();
+  const es = new EventSource('/api/v1/runs/' + encodeURIComponent(runId) + '/stream');
+  state.es = es;
+
+  es.addEventListener('status', ev => {
+    const d = JSON.parse(ev.data);
+    const el = document.getElementById('run-status');
+    if (el) el.innerHTML = statusTag(d.data?.status);
+  });
+
+  es.addEventListener('metric', ev => {
+    const d = JSON.parse(ev.data).data;
+    if (!d) return;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    set('kpi-rps', fmt(d.rps, 1));
+    set('kpi-vus', fmt(d.vus));
+    set('kpi-p95', fmtMs(d.p95));
+    set('kpi-err', (d.errorRate * 100).toFixed(2) + '%');
+
+    state.series.push({ rps: d.rps || 0, p95: d.p95 || 0 });
+    if (state.series.length > 180) state.series.shift();
+    drawChart();
+  });
+
+  es.addEventListener('insight', ev => {
+    const d = JSON.parse(ev.data).data;
+    const box = document.getElementById('events');
+    if (box && d) {
+      if (box.querySelector('.muted')) box.innerHTML = '';
+      const div = document.createElement('div');
+      div.innerHTML = `<span class="tag doubtful">${esc(d.Type)}</span> ${esc(d.Title)}<div class="muted">${esc(d.Detail)}</div>`;
+      box.prepend(div);
+    }
+  });
+
+  es.addEventListener('done', () => {
+    closeStream();
+    loadReport(runId);
+  });
+
+  es.onerror = () => { /* 断线时浏览器自动重连 */ };
+}
+
+function closeStream() {
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+}
+
+function drawChart() {
+  const canvas = document.getElementById('chart');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const data = state.series;
+  if (data.length < 2) return;
+
+  const maxRps = Math.max(...data.map(d => d.rps), 1);
+  const maxP95 = Math.max(...data.map(d => d.p95), 1);
+
+  const grid = 'rgba(42,50,61,.8)';
+  ctx.strokeStyle = grid;
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    const y = (h / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const x = i => (i / (data.length - 1)) * (w - 8) + 4;
+
+  ctx.beginPath();
+  data.forEach((d, i) => {
+    const y = h - (d.rps / maxRps) * (h - 12) - 6;
+    i === 0 ? ctx.moveTo(x(i), y) : ctx.lineTo(x(i), y);
+  });
+  ctx.strokeStyle = '#4f9cf9';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  data.forEach((d, i) => {
+    const y = h - (d.p95 / maxP95) * (h - 12) - 6;
+    i === 0 ? ctx.moveTo(x(i), y) : ctx.lineTo(x(i), y);
+  });
+  ctx.strokeStyle = '#f85149';
+  ctx.setLineDash([4, 4]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+async function loadReport(runId) {
+  const box = document.getElementById('report');
+  if (!box) return;
+  box.innerHTML = `<div class="card muted">生成报告中…</div>`;
+  try {
+    const rep = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/report');
+    renderReport(box, rep);
+  } catch (e) {
+    box.innerHTML = `<div class="card">报告生成失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderReport(box, rep) {
+  const agg = rep.aggregate || {};
+  const concl = rep.conclusion;
+
+  box.innerHTML = `
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <h3 style="margin:0 0 6px">结论</h3>
+          <div style="font-size:20px;font-weight:600">
+            <span class="tag ${concl}">${conclusionText(concl)}</span>
+            ${esc(rep.headline || '')}
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px">
+          ${fmt(agg.shardsOk)}/${fmt(agg.shards)} 分片有数据 ·
+          时长 ${fmtMs(agg.durationMs)} · p95 算法 ${esc(agg.p95Method || '-')}
+        </div>
+      </div>
+    </div>
+
+    <div class="grid cols-4" style="margin-bottom:16px">
+      <div class="card"><h3>总请求</h3><div class="kpi">${fmt(agg.requests)}</div></div>
+      <div class="card"><h3>平均 RPS</h3><div class="kpi">${fmt(agg.rps, 1)}</div></div>
+      <div class="card"><h3>p95</h3><div class="kpi">${fmtMs(agg.overall?.p95)}</div></div>
+      <div class="card"><h3>错误率</h3><div class="kpi">${((agg.errorRate || 0) * 100).toFixed(2)}<small>%</small></div></div>
+    </div>
+
+    <div class="grid cols-2">
+      <div class="card">
+        <h3>阈值复算</h3>
+        <table>
+          <thead><tr><th>指标</th><th>统计量</th><th>要求</th><th>实际</th><th>结果</th></tr></thead>
+          <tbody>
+            ${(rep.thresholds || []).map(t => `
+              <tr>
+                <td class="mono">${esc(t.metric)}${t.selector ? '{' + esc(t.selector) + '}' : ''}</td>
+                <td>${esc(t.stat)}</td>
+                <td class="num">${esc(t.op)} ${fmt(t.value, 2)}</td>
+                <td class="num">${fmt(t.actual, 2)}</td>
+                <td>${t.passed ? '<span class="tag pass">通过</span>' : '<span class="tag fail">未通过</span>'}</td>
+              </tr>`).join('') || `<tr><td colspan="5" class="muted">没有配置阈值</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>接口维度</h3>
+        <table>
+          <thead><tr><th>步骤</th><th>请求</th><th>p95</th><th>错误率</th></tr></thead>
+          <tbody>
+            ${(rep.steps || []).map(s => `
+              <tr>
+                <td class="mono">${esc(s.name)}</td>
+                <td class="num">${fmt(s.requests)}</td>
+                <td class="num">${fmtMs(s.p95)}</td>
+                <td class="num">${(s.errorRate * 100).toFixed(2)}%</td>
+              </tr>`).join('') || `<tr><td colspan="4" class="muted">无数据</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ 压测机 */
+
+async function renderAgents() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  try {
+    state.agents = await api('/api/v1/agents');
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+
+  app.innerHTML = `
+    <div class="card">
+      <h3>压测机池</h3>
+      ${state.agents.length === 0 ? `
+        <div class="muted">
+          还没有 Agent 注册。在压测机上运行：<br>
+          <code class="mono">k6p-agent --server=http://&lt;控制面&gt;:8080 --labels=region=sz --max-vu=3000</code>
+        </div>` : `
+      <table>
+        <thead><tr><th>ID</th><th>主机</th><th>标签</th><th>CPU</th><th>网卡</th><th>最大 VU</th><th>k6</th><th>心跳</th></tr></thead>
+        <tbody>
+          ${state.agents.map(a => `
+            <tr>
+              <td class="mono">${esc(a.ID.slice(0, 12))}</td>
+              <td>${esc(a.Hostname)}</td>
+              <td>${Object.entries(a.Labels || {}).map(([k, v]) => `<span class="tag">${esc(k)}=${esc(v)}</span>`).join('')}</td>
+              <td class="num">${fmt(a.CPUCores)}c</td>
+              <td class="num">${fmt(a.NetMbps)}M</td>
+              <td class="num">${fmt(a.MaxVU)}</td>
+              <td class="mono" style="font-size:12px">${esc((a.K6Versions || []).join(','))}</td>
+              <td>${a.online ? '<span class="tag pass">在线</span>' : '<span class="tag fail">离线</span>'}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ 启动 */
+
+async function pollHealth() {
+  try {
+    const h = await api('/healthz');
+    healthEl.className = 'pill ok';
+    healthEl.textContent = `v${h.version} · k6 ${h.k6 || 'n/a'}`;
+  } catch (e) {
+    healthEl.className = 'pill bad';
+    healthEl.textContent = '控制面不可达';
+  }
+}
+
+(async function boot() {
+  await pollHealth();
+  setInterval(pollHealth, 20000);
+  const { view, id } = parseHash();
+  state.view = view;
+  [...nav.children].forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  route(view, id);
+})();

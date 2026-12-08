@@ -1,0 +1,512 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/arayte-xu/k6p/internal/compiler"
+	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/report"
+	"github.com/arayte-xu/k6p/internal/store"
+	"github.com/arayte-xu/k6p/pkg/model"
+)
+
+// ---------------------------------------------------------------- basic
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "ok",
+		"version":    s.version,
+		"k6":         s.k6Version,
+		"time":       time.Now().UTC(),
+		"uptimeSec":  int(time.Since(s.startedAt).Seconds()),
+		"activeRuns": s.orch.Active(),
+	})
+}
+
+func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.store.Stats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	stats["activeRuns"] = s.orch.Active()
+	writeJSON(w, http.StatusOK, stats)
+}
+
+// ---------------------------------------------------------------- scenarios
+
+type scenarioRequest struct {
+	Name string            `json:"name"`
+	Spec model.Spec        `json:"spec"`
+	Tags map[string]string `json:"tags,omitempty"`
+}
+
+func (s *Server) listScenarios(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListScenarios(r.Context(), 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
+	var req scenarioRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if req.Name == "" {
+		req.Name = req.Spec.Name
+	}
+	if req.Name == "" {
+		writeErr(w, http.StatusBadRequest, "name is required")
+		return
+	}
+
+	if err := compiler.Validate(&req.Spec); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Spec.Normalize()
+
+	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode)}
+	if sc.Mode == "" {
+		sc.Mode = string(model.ModeLoad)
+	}
+	if err := s.store.CreateScenario(r.Context(), sc); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "scenario.create", sc.ID, sc.Name)
+	writeJSON(w, http.StatusCreated, sc)
+}
+
+func (s *Server) getScenario(w http.ResponseWriter, r *http.Request) {
+	sc, err := s.store.GetScenario(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, sc)
+}
+
+func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetScenario(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+
+	var req scenarioRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if err := compiler.Validate(&req.Spec); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Spec.Normalize()
+
+	existing.Name = req.Name
+	if existing.Name == "" {
+		existing.Name = req.Spec.Name
+	}
+	existing.Spec = req.Spec
+	existing.Tags = req.Tags
+	existing.Mode = string(req.Spec.Mode)
+
+	if err := s.store.UpdateScenario(r.Context(), existing); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "scenario.update", id, fmt.Sprintf("v%d", existing.SpecVersion))
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (s *Server) deleteScenario(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteScenario(r.Context(), id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.audit(r, "scenario.delete", id, "")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+}
+
+func (s *Server) compileScenario(w http.ResponseWriter, r *http.Request) {
+	sc, err := s.store.GetScenario(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	res, err := compiler.CompileSpec(&sc.Spec)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"script": res.Script,
+		"hash":   res.Hash,
+		"env":    res.Env,
+	})
+}
+
+func (s *Server) validateScenario(w http.ResponseWriter, r *http.Request) {
+	var req scenarioRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+
+	res, err := compiler.CompileSpec(&req.Spec)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+
+	// 顺带把分片计划与容量评估跑一遍，问题在发起前就暴露。
+	plan, planErr := engine.BuildPlan(&req.Spec, 1)
+	out := map[string]any{
+		"valid":      true,
+		"scriptHash": res.Hash,
+		"script":     res.Script,
+	}
+	if planErr == nil {
+		out["totalVus"] = plan.TotalVUs
+		out["totalRps"] = plan.TotalRPS
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// validateSpecBody 校验「还没保存」的 TestSpec，编辑器里点一下就能知道能不能跑。
+func (s *Server) validateSpecBody(w http.ResponseWriter, r *http.Request) {
+	var spec model.Spec
+	if err := decodeJSON(w, r, &spec); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	spec.Normalize()
+
+	res, err := compiler.CompileSpec(&spec)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+
+	out := map[string]any{
+		"valid":      true,
+		"script":     res.Script,
+		"scriptHash": res.Hash,
+	}
+	if plan, err := engine.BuildPlan(&spec, 1); err == nil {
+		out["totalVus"] = plan.TotalVUs
+		out["totalRps"] = plan.TotalRPS
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// compileSpecBody 只返回编译产物，不落库。
+func (s *Server) compileSpecBody(w http.ResponseWriter, r *http.Request) {
+	var spec model.Spec
+	if err := decodeJSON(w, r, &spec); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	res, err := compiler.CompileSpec(&spec)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"script": res.Script,
+		"hash":   res.Hash,
+		"env":    res.Env,
+	})
+}
+
+// ---------------------------------------------------------------- runs
+
+type startRunRequest struct {
+	ScenarioID  string `json:"scenarioId"`
+	Shards      int    `json:"shards"`
+	BaseURL     string `json:"baseUrl"`
+	TriggeredBy string `json:"triggeredBy"`
+}
+
+func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
+	var req startRunRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if req.ScenarioID == "" {
+		writeErr(w, http.StatusBadRequest, "scenarioId is required")
+		return
+	}
+
+	sc, err := s.store.GetScenario(r.Context(), req.ScenarioID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+
+	spec := sc.Spec
+	if req.BaseURL != "" {
+		spec.Target.Override = req.BaseURL
+	}
+	if _, err := engine.ResolveBaseURL(&spec); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	plan, err := engine.BuildPlan(&spec, max(1, req.Shards))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	run := &store.Run{
+		ScenarioID:   sc.ID,
+		ScenarioName: sc.Name,
+		Spec:         spec,
+		Mode:         sc.Mode,
+		Env:          spec.Target.Env,
+		PlannedVUs:   plan.TotalVUs,
+		PlannedRPS:   plan.TotalRPS,
+		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
+	}
+	if err := s.store.CreateRun(r.Context(), run); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	shards := req.Shards
+	if shards <= 0 {
+		shards = 2
+	}
+	if err := s.orch.Start(run, shards); err != nil {
+		_ = s.store.SetRunStatus(r.Context(), run.ID, store.RunFailed, err.Error())
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+
+	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", sc.ID, shards))
+	writeJSON(w, http.StatusCreated, run)
+}
+
+func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListRuns(r.Context(), r.URL.Query().Get("scenarioId"), 100)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	shards, _ := s.store.ListShards(r.Context(), id)
+	insights, _ := s.store.ListInsights(r.Context(), id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run":      run,
+		"shards":   shards,
+		"insights": insights,
+	})
+}
+
+func (s *Server) stopRun(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	_ = decodeJSON(w, r, &req)
+	graceful := req.Mode != "force"
+
+	id := r.PathValue("id")
+	if err := s.orch.Stop(id, graceful); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	s.audit(r, "run.stop", id, req.Mode)
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": id, "mode": defaultStr(req.Mode, "graceful")})
+}
+
+func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	shards, err := s.store.ListShards(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	insights, _ := s.store.ListInsights(r.Context(), id)
+
+	rep := report.Build(run, shards, insights)
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	ch, cancel := s.orch.Bus().Subscribe(runID)
+	defer cancel()
+
+	// 先补一个当前状态，避免前端连接晚了看不到任何事件。
+	if run, err := s.store.GetRun(r.Context(), runID); err == nil {
+		sendSSE(w, engine.Event{
+			RunID: runID, Type: engine.EventStatus, At: time.Now(),
+			Data: map[string]any{"status": string(run.Status)},
+		})
+		flusher.Flush()
+	}
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		case e, ok := <-ch:
+			if !ok {
+				return
+			}
+			sendSSE(w, e)
+			flusher.Flush()
+			if e.Type == engine.EventDone {
+				return
+			}
+		}
+	}
+}
+
+func sendSSE(w http.ResponseWriter, e engine.Event) {
+	b, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, b)
+}
+
+// ---------------------------------------------------------------- agents
+
+func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListAgents(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	now := time.Now()
+	type agentView struct {
+		store.Agent
+		Online bool `json:"online"`
+	}
+	out := make([]agentView, 0, len(list))
+	for _, a := range list {
+		out = append(out, agentView{Agent: a, Online: a.Online(now)})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) agentHeartbeat(w http.ResponseWriter, r *http.Request) {
+	var a store.Agent
+	if err := decodeJSON(w, r, &a); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if a.ID == "" {
+		writeErr(w, http.StatusBadRequest, "id is required")
+		return
+	}
+	if err := s.store.UpsertAgent(r.Context(), &a); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------------------------------------------------------- estimate & audit
+
+func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ScenarioID   string     `json:"scenarioId"`
+		Spec         model.Spec `json:"spec"`
+		AvgRespBytes float64    `json:"avgRespBytes"`
+		KeepAlive    bool       `json:"keepAlive"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+
+	spec := req.Spec
+	if req.ScenarioID != "" {
+		sc, err := s.store.GetScenario(r.Context(), req.ScenarioID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "scenario not found")
+			return
+		}
+		spec = sc.Spec
+	}
+
+	list, _ := s.store.ListAgents(r.Context())
+	profiles := make([]engine.AgentProfile, 0, len(list))
+	for _, a := range list {
+		profiles = append(profiles, engine.AgentProfile{
+			ID: a.ID, CPUCores: a.CPUCores, NetMbps: a.NetMbps, MaxVU: a.MaxVU,
+		})
+	}
+	if len(profiles) == 0 {
+		// 没注册 Agent 时按一台 16C32G / 1Gbps 兜底，让用户至少能看到量级
+		profiles = []engine.AgentProfile{{ID: "assumed-16c", CPUCores: 16, NetMbps: 1000}}
+	}
+
+	writeJSON(w, http.StatusOK, engine.EstimateCapacity(&spec, profiles, req.AvgRespBytes, req.KeepAlive))
+}
+
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListAudit(r.Context(), 200)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// ---------------------------------------------------------------- misc
+
+func defaultStr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+

@@ -1,43 +1,104 @@
-// k6p-server 是控制面入口。
-//
-// P0 阶段只提供健康检查与版本信息，编排、调度、聚合等能力按 Roadmap 逐步接入。
+// k6p-server 是控制面入口：HTTP API + 内嵌控制台 + 本机执行编排。
 package main
 
 import (
-	"encoding/json"
+	"context"
+	"errors"
 	"flag"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
+
+	"github.com/arayte-xu/k6p/internal/api"
+	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/store"
 )
 
-const version = "0.1.0-dev"
+const version = "0.3.0"
 
 func main() {
-	addr := flag.String("addr", ":8080", "监听地址")
+	addr := flag.String("addr", ":8080", "HTTP 监听地址")
+	dbPath := flag.String("db", "k6p.db", "SQLite 数据文件")
+	workDir := flag.String("work", "runs", "编译产物与分片日志的落盘目录")
+	maxShards := flag.Int("max-shards", 16, "单次执行允许的最大分片数（本机进程数上限）")
+	k6Bin := flag.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
 	flag.Parse()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "ok",
-			"version": version,
-			"time":    time.Now().UTC().Format(time.RFC3339),
-			"prod":    "disabled",
-		})
-	})
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	srv := &http.Server{
+	if *k6Bin != "" {
+		if err := os.Setenv("K6_BIN", *k6Bin); err != nil {
+			log.Error("set K6_BIN", "err", err)
+		}
+	}
+
+	k6Path, err := engine.LocateK6()
+	if err != nil {
+		// 没有 k6 也能起控制面：可以编辑场景、看历史报告，只是无法发起执行。
+		log.Warn("k6 not found, runs will fail until it is installed", "err", err)
+	} else {
+		log.Info("k6 located", "path", k6Path)
+	}
+
+	k6Version := "unknown"
+	if k6Path != "" {
+		if v, err := engine.K6Version(context.Background(), k6Path); err == nil {
+			k6Version = v
+		}
+	}
+
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		log.Error("open store", "err", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+
+	// 控制面重启后，上一轮还在 running 的执行已经没有进程在跑了，标成孤儿，
+	// 避免 UI 上永远显示「运行中」。
+	if actives, err := st.ListActiveRuns(ctx); err == nil {
+		for _, r := range actives {
+			_ = st.SetRunStatus(ctx, r.ID, store.RunOrphaned, "control plane restarted")
+			log.Warn("marked orphaned run", "run", r.ID, "was", string(r.Status))
+		}
+	}
+
+	orch := engine.New(st, k6Path, *workDir, *maxShards)
+	srv := api.New(st, orch, version, k6Version, log)
+
+	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		// 不设 WriteTimeout：SSE 是长连接，写超时会把实时推送掐断。
 	}
 
-	log.Printf("k6p-server %s listening on %s (prod testing: disabled)", version, *addr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("k6p-server: %v", err)
+	go func() {
+		log.Info("k6p-server started", "addr", *addr, "version", version, "k6", k6Version, "db", *dbPath, "work", *workDir)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("listen", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	<-sig
+
+	log.Info("shutting down, stopping active runs")
+	for _, id := range orch.ActiveRunIDs() {
+		_ = orch.Stop(id, true)
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Error("shutdown", "err", err)
+	}
+	log.Info("bye")
 }

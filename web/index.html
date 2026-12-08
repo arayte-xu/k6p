@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>k6p · k6 压测平台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="logo">k6<span>p</span></div>
+    <nav id="nav">
+      <button data-view="dash" class="active">概览</button>
+      <button data-view="scenarios">场景</button>
+      <button data-view="runs">执行</button>
+      <button data-view="agents">压测机</button>
+    </nav>
+    <div class="spacer"></div>
+    <span id="health" class="pill">连接中…</span>
+  </header>
+  <main id="app"></main>
+  <script src="/app.js"></script>
+</body>
+</html>

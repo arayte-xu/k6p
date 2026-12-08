@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -378,6 +379,68 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
+// compareRun 把本次执行和同场景上一次已完成的执行放在一起看。
+//
+// 回归门禁最怕"这次 p95 高一点到底算不算回退"，所以这里直接给出相对基线的
+// 变化百分比与是否越过阈值，而不是把两个数字丢给使用者自己比。
+func (s *Server) compareRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.comparisonFor(r.Context(), run))
+}
+
+// comparisonFor 找同场景上一次已完成的执行作为基线，并算出对比结果。
+func (s *Server) comparisonFor(ctx context.Context, run *store.Run) *report.Comparison {
+	shards, _ := s.store.ListShards(ctx, run.ID)
+	current := report.Build(run, shards, nil)
+
+	var base *report.Report
+	if run.ScenarioID != "" {
+		list, _ := s.store.ListRuns(ctx, run.ScenarioID, 50)
+		for i := range list {
+			cand := &list[i]
+			if cand.ID == run.ID || cand.Status != store.RunCompleted {
+				continue
+			}
+			// 只认时间更早的，避免把"未来"的执行当基线。
+			if run.StartedAt != nil && cand.StartedAt != nil && !cand.StartedAt.Before(*run.StartedAt) {
+				continue
+			}
+			bs, _ := s.store.ListShards(ctx, cand.ID)
+			base = report.Build(cand, bs, nil)
+			break
+		}
+	}
+	return report.Compare(base, current)
+}
+
+// exportReport 输出可直接贴进 PR 的 Markdown（?format=json 则回原始报告）。
+func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	shards, _ := s.store.ListShards(r.Context(), id)
+	insights, _ := s.store.ListInsights(r.Context(), id)
+	rep := report.Build(run, shards, insights)
+
+	if r.URL.Query().Get("format") == "json" {
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+
+	cmp := s.comparisonFor(r.Context(), run)
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.md"`, run.ID))
+	_, _ = w.Write([]byte(report.Markdown(rep, cmp)))
+}
+
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
 	flusher, ok := w.(http.Flusher)
@@ -596,19 +659,19 @@ func (s *Server) analyzeRun(w http.ResponseWriter, r *http.Request) {
 
 	agg := rep.Aggregate
 	summary := map[string]any{
-		"结论":     rep.Conclusion,
-		"说明":     rep.Headline,
-		"模式":     rep.Mode,
-		"请求总数":   agg.Requests,
-		"平均RPS":  agg.RPS,
-		"错误率":    agg.ErrorRate,
-		"p50":    agg.Overall.P50,
-		"p95":    agg.Overall.P95,
-		"p99":    agg.Overall.P99,
+		"结论":    rep.Conclusion,
+		"说明":    rep.Headline,
+		"模式":    rep.Mode,
+		"请求总数":  agg.Requests,
+		"平均RPS": agg.RPS,
+		"错误率":   agg.ErrorRate,
+		"p50":   agg.Overall.P50,
+		"p95":   agg.Overall.P95,
+		"p99":   agg.Overall.P99,
 		"分片有数据": fmt.Sprintf("%d/%d", agg.ShardsOK, agg.Shards),
-		"丢弃迭代":   agg.DroppedIterations,
-		"阈值":     rep.Thresholds,
-		"接口":     rep.Steps,
+		"丢弃迭代":  agg.DroppedIterations,
+		"阈值":    rep.Thresholds,
+		"接口":    rep.Steps,
 	}
 
 	text, err := s.ai.Analyze(r.Context(), summary)
@@ -631,4 +694,3 @@ func defaultStr(v, fallback string) string {
 	}
 	return v
 }
-

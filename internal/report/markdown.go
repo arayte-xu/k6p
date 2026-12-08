@@ -1,0 +1,104 @@
+package report
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Markdown 把报告渲染成一段可直接贴进 PR、工单或群聊的文字。
+//
+// 顺序刻意做成「结论 → 关键数字 → 未达标项 → 与基线对比 → 接口明细」，
+// 让人看前五行就知道这次该不该拦。
+func Markdown(r *Report, cmp *Comparison) string {
+	if r == nil {
+		return "没有报告数据\n"
+	}
+	var b strings.Builder
+
+	icon := map[string]string{
+		"pass":     "✅ 达标",
+		"fail":     "❌ 未达标",
+		"doubtful": "⚠️ 结论存疑",
+	}[r.Conclusion]
+	if icon == "" {
+		icon = r.Conclusion
+	}
+
+	fmt.Fprintf(&b, "## %s · %s\n\n", r.Scenario, icon)
+	fmt.Fprintf(&b, "> %s\n\n", r.Headline)
+
+	if r.Aggregate != nil {
+		a := r.Aggregate
+		fmt.Fprintf(&b, "| 指标 | 数值 |\n|---|---|\n")
+		fmt.Fprintf(&b, "| 请求数 | %d |\n", a.Requests)
+		fmt.Fprintf(&b, "| 失败数 | %d |\n", a.Failed)
+		fmt.Fprintf(&b, "| 错误率 | %.2f%% |\n", a.ErrorRate*100)
+		fmt.Fprintf(&b, "| 平均 RPS | %.1f |\n", a.RPS)
+		fmt.Fprintf(&b, "| p50 / p95 / p99 | %.1f / %.1f / %.1f ms |\n", a.Overall.P50, a.Overall.P95, a.Overall.P99)
+		fmt.Fprintf(&b, "| 分片 | %d / %d 有数据 |\n", a.ShardsOK, a.Shards)
+		if a.DroppedIterations > 0 {
+			fmt.Fprintf(&b, "| 未发起的迭代 | %d（压测机未打满，结论可信度下降） |\n", a.DroppedIterations)
+		}
+		if a.Partial {
+			fmt.Fprintf(&b, "\n**注意**：缺失分片 %s，聚合数据不完整。\n", strings.Join(a.MissingShards, ", "))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(r.Thresholds) > 0 {
+		b.WriteString("### 阈值\n\n| 指标 | 实际 | 要求 | 结果 |\n|---|---|---|---|\n")
+		for _, t := range r.Thresholds {
+			mark := "通过"
+			if !t.Passed {
+				mark = "**未通过**"
+			}
+			fmt.Fprintf(&b, "| %s.%s | %.2f | %s %.2f | %s |\n", t.Metric, t.Stat, t.Actual, t.Op, t.Value, mark)
+		}
+		b.WriteString("\n")
+	}
+
+	if cmp != nil && cmp.BaseRunID != "" {
+		fmt.Fprintf(&b, "### 与基线对比（%s，结论 %s）\n\n", short(cmp.BaseRunID), cmp.BaseConclusion)
+		fmt.Fprintf(&b, "%s\n\n", cmp.Summary)
+		b.WriteString("| 指标 | 基线 | 本次 | 变化 |\n|---|---|---|---|\n")
+		for _, d := range cmp.Deltas {
+			pct := "-"
+			if d.Pct != nil {
+				pct = fmt.Sprintf("%+.1f%%", *d.Pct)
+			}
+			fmt.Fprintf(&b, "| %s | %.2f %s | %.2f %s | %s |\n", d.Metric, d.Base, d.Unit, d.Current, d.Unit, pct)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(r.Steps) > 0 {
+		b.WriteString("### 接口维度\n\n| 接口 | 请求 | 失败 | 错误率 | p95 | p99 |\n|---|---|---|---|---|---|\n")
+		steps := append([]StepSummary(nil), r.Steps...)
+		sort.SliceStable(steps, func(i, j int) bool { return steps[i].P95 > steps[j].P95 })
+		for _, s := range steps {
+			fmt.Fprintf(&b, "| %s | %d | %d | %.2f%% | %.1f ms | %.1f ms |\n",
+				s.Name, s.Requests, s.Failed, s.ErrorRate*100, s.P95, s.P99)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(r.Insights) > 0 {
+		b.WriteString("### 归因\n\n")
+		for _, i := range r.Insights {
+			fmt.Fprintf(&b, "- [%s] **%s**：%s\n", i.Severity, i.Title, i.Detail)
+		}
+		b.WriteString("\n")
+	}
+
+	fmt.Fprintf(&b, "_执行 %s，生成于 %s_\n", short(r.RunID), time.Now().Format("2006-01-02 15:04:05"))
+	return b.String()
+}
+
+func short(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}

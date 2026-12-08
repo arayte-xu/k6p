@@ -22,22 +22,22 @@ type StepSummary struct {
 
 // Report 是一次执行的完整结论。
 type Report struct {
-	RunID       string                   `json:"runId"`
-	ScenarioID  string                   `json:"scenarioId"`
-	Scenario    string                   `json:"scenario"`
-	Mode        string                   `json:"mode"`
-	Status      string                   `json:"status"`
-	Conclusion  string                   `json:"conclusion"`
-	Headline    string                   `json:"headline"`
-	StartedAt   *time.Time               `json:"startedAt,omitempty"`
-	EndedAt     *time.Time               `json:"endedAt,omitempty"`
-	DurationMs  int64                    `json:"durationMs"`
-	Aggregate   *metrics.Aggregate       `json:"aggregate"`
+	RunID       string                    `json:"runId"`
+	ScenarioID  string                    `json:"scenarioId"`
+	Scenario    string                    `json:"scenario"`
+	Mode        string                    `json:"mode"`
+	Status      string                    `json:"status"`
+	Conclusion  string                    `json:"conclusion"`
+	Headline    string                    `json:"headline"`
+	StartedAt   *time.Time                `json:"startedAt,omitempty"`
+	EndedAt     *time.Time                `json:"endedAt,omitempty"`
+	DurationMs  int64                     `json:"durationMs"`
+	Aggregate   *metrics.Aggregate        `json:"aggregate"`
 	Thresholds  []metrics.ThresholdResult `json:"thresholds"`
-	Steps       []StepSummary            `json:"steps"`
-	Shards      []store.Shard            `json:"shards"`
-	Insights    []store.Insight          `json:"insights"`
-	GeneratedAt time.Time                `json:"generatedAt"`
+	Steps       []StepSummary             `json:"steps"`
+	Shards      []store.Shard             `json:"shards"`
+	Insights    []store.Insight           `json:"insights"`
+	GeneratedAt time.Time                 `json:"generatedAt"`
 }
 
 // Build 汇总分片摘要并复算阈值。

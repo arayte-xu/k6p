@@ -130,9 +130,9 @@ func TestAnalyzeSendsPayload(t *testing.T) {
 
 func TestStripCodeFence(t *testing.T) {
 	cases := map[string]string{
-		"{\"a\":1}":                "{\"a\":1}",
-		"```json\n{\"a\":1}\n```":  "{\"a\":1}",
-		"```\n{\"a\":1}\n```":      "{\"a\":1}",
+		"{\"a\":1}":               "{\"a\":1}",
+		"```json\n{\"a\":1}\n```": "{\"a\":1}",
+		"```\n{\"a\":1}\n```":     "{\"a\":1}",
 	}
 	for in, want := range cases {
 		if got := stripCodeFence(in); got != want {

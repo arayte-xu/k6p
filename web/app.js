@@ -694,16 +694,46 @@ async function loadReport(runId) {
   if (!box) return;
   box.innerHTML = `<div class="card muted">生成报告中…</div>`;
   try {
-    const rep = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/report');
-    renderReport(box, rep);
+    const [rep, cmp] = await Promise.all([
+      api('/api/v1/runs/' + encodeURIComponent(runId) + '/report'),
+      api('/api/v1/runs/' + encodeURIComponent(runId) + '/compare').catch(() => null),
+    ]);
+    renderReport(box, rep, cmp);
   } catch (e) {
     box.innerHTML = `<div class="card">报告生成失败：${esc(e.message)}</div>`;
   }
 }
 
-function renderReport(box, rep) {
+function renderCompare(cmp) {
+  const rows = (cmp.deltas || []).map(d => {
+    const pct = d.pct == null ? '-' : (d.pct >= 0 ? '+' : '') + d.pct.toFixed(1) + '%';
+    return `<tr>
+      <td>${esc(d.metric)}</td>
+      <td class="num">${fmt(d.base, 2)} ${esc(d.unit)}</td>
+      <td class="num">${fmt(d.current, 2)} ${esc(d.unit)}</td>
+      <td class="num">${pct}</td>
+      <td>${d.worse ? '<span class="tag fail">回退</span>' : '<span class="tag pass">正常</span>'}</td>
+    </tr>`;
+  }).join('');
+
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">与基线对比</h3>
+        <span class="muted" style="font-size:12px">基线 ${esc(cmp.baseRunId.slice(0, 12))} · 结论 ${esc(cmp.baseConclusion || '-')}</span>
+      </div>
+      <div style="margin-bottom:8px">${esc(cmp.summary || '')}</div>
+      <table>
+        <thead><tr><th>指标</th><th>基线</th><th>本次</th><th>变化</th><th>判定</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+}
+
+function renderReport(box, rep, cmp) {
   const agg = rep.aggregate || {};
   const concl = rep.conclusion;
+  const t = token();
 
   box.innerHTML = `
     <div class="card" style="margin-bottom:16px">
@@ -715,9 +745,12 @@ function renderReport(box, rep) {
             ${esc(rep.headline || '')}
           </div>
         </div>
-        <div class="muted" style="font-size:12px">
+        <div class="muted" style="font-size:12px;text-align:right">
           ${fmt(agg.shardsOk)}/${fmt(agg.shards)} 分片有数据 ·
           时长 ${fmtMs(agg.durationMs)} · p95 算法 ${esc(agg.p95Method || '-')}
+          <div style="margin-top:8px">
+            <a class="btn" href="/api/v1/runs/${encodeURIComponent(rep.runId)}/export${t ? '?token=' + encodeURIComponent(t) : ''}" target="_blank" rel="noopener">导出 Markdown</a>
+          </div>
         </div>
       </div>
     </div>
@@ -728,6 +761,8 @@ function renderReport(box, rep) {
       <div class="card"><h3>p95</h3><div class="kpi">${fmtMs(agg.overall?.p95)}</div></div>
       <div class="card"><h3>错误率</h3><div class="kpi">${((agg.errorRate || 0) * 100).toFixed(2)}<small>%</small></div></div>
     </div>
+
+    ${cmp && cmp.baseRunId ? renderCompare(cmp) : ''}
 
     <div class="grid cols-2">
       <div class="card">

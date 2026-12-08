@@ -1,0 +1,27 @@
+# binaries
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# go
+/cover.out
+
+# ide
+.idea/
+.vscode/
+
+# env & local config
+.env
+.env.local
+*.local.yaml
+
+# runtime
+logs/
+tmp/
+docker-data/
+
+# os
+.DS_Store
+Thumbs.db

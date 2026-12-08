@@ -217,9 +217,15 @@ func extract(s *Summary, stepIDs []string) *shardSample {
 	}
 
 	if m, ok := s.Metrics["http_req_failed"]; ok {
-		smp.Failed = int64(m.Values["fails"])
-		// 老版本 k6 只给 rate，没有 passes/fails 时按 rate×count 反推。
-		if _, has := m.Values["fails"]; !has {
+		// k6 的 Rate 指标里 passes 是「条件为真」的次数。对 http_req_failed 而言，
+		// 条件为真就等于这次请求失败，所以失败数要取 passes 而不是 fails。
+		// （fails 是成功请求数，两者都为零时才退回 rate 反推。）
+		passes, hasPasses := m.Values["passes"]
+		fails := m.Values["fails"]
+		switch {
+		case hasPasses && passes+fails > 0:
+			smp.Failed = int64(passes)
+		case m.Values["rate"] > 0:
 			smp.Failed = int64(math.Round(m.Values["rate"] * float64(smp.Requests)))
 		}
 	}
@@ -279,7 +285,12 @@ func extract(s *Summary, stepIDs []string) *shardSample {
 		}
 		var failed int64
 		if fm, ok := s.Metrics["http_req_failed{name:"+name+"}"]; ok {
-			failed = int64(fm.Values["fails"])
+			// 同 http_req_failed 全局口径：passes 才是失败数。
+			if _, has := fm.Values["passes"]; has {
+				failed = int64(fm.Values["passes"])
+			} else {
+				failed = int64(fm.Values["fails"])
+			}
 		}
 		var count int64
 		if rm, ok := s.Metrics["http_reqs{name:"+name+"}"]; ok {

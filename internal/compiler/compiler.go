@@ -413,6 +413,13 @@ func (g *gen) writeDefault() error {
 	}
 	g.p("}")
 	g.p("")
+	// 摘要走 handleSummary：k6 的 --summary-export 在新版本已移除，写文件由脚本自己负责。
+	g.p("export function handleSummary(data) {")
+	g.p("  const out = {};")
+	g.p("  if (__ENV.SUMMARY_OUT) { out[__ENV.SUMMARY_OUT] = JSON.stringify(data); }")
+	g.p("  return out;")
+	g.p("}")
+	g.p("")
 	return nil
 }
 

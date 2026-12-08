@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,13 +77,16 @@ func (o *Orchestrator) Agents() []AgentTarget {
 }
 
 // launch 决定第 i 个分片落在哪里：有 Agent 就轮转下发，否则本机多进程。
-func (o *Orchestrator) launch(ctx context.Context, i int, job Job) (ShardHandle, string, error) {
+//
+// 本机端口不写死 6565+i：同一台机器上可能有别的进程（或上一次执行的残留）
+// 正占着某个端口，k6 会以 bind 失败直接退出。这里从 6565 起找第一个空闲端口。
+func (o *Orchestrator) launch(ctx context.Context, i int, job Job, used map[int]bool) (ShardHandle, string, error) {
 	o.mu.Lock()
 	agents := append([]AgentTarget(nil), o.agents...)
 	o.mu.Unlock()
 
 	if len(agents) == 0 {
-		job.Port = 6565 + i
+		job.Port = pickPort(6565, used)
 		h, err := o.runner.Start(ctx, job)
 		return h, "", err
 	}
@@ -92,6 +96,24 @@ func (o *Orchestrator) launch(ctx context.Context, i int, job Job) (ShardHandle,
 	l := &RemoteLauncher{Target: target}
 	h, err := l.Launch(ctx, job)
 	return h, target.ID, err
+}
+
+// pickPort 找一个本机可绑定的端口，并记入 used 避免同批分片撞车。
+func pickPort(base int, used map[int]bool) int {
+	for p := base; p < base+2000; p++ {
+		if used[p] {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			continue
+		}
+		_ = ln.Close()
+		used[p] = true
+		return p
+	}
+	used[base] = true
+	return base
 }
 
 // Start 异步发起一次执行，立即返回。
@@ -213,6 +235,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	o.setStatus(ctx, run.ID, store.RunProvisioning, "")
 	handles := make([]ShardHandle, 0, len(plan.Shards))
 	startFails := 0
+	usedPorts := map[int]bool{}
 	for i, sp := range plan.Shards {
 		dir := filepath.Join(o.workDir, run.ID, fmt.Sprintf("shard-%02d", i))
 		job := Job{
@@ -227,7 +250,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 			Dir:        dir,
 			Paused:     true,
 		}
-		h, agentID, err := o.launch(ctx, i, job)
+		h, agentID, err := o.launch(ctx, i, job, usedPorts)
 		if err != nil {
 			startFails++
 			shards[i].Status = "failed"

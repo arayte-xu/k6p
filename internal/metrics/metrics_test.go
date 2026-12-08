@@ -179,3 +179,43 @@ func TestParseSummary(t *testing.T) {
 		t.Fatal("expected error for summary without metrics")
 	}
 }
+
+// k6 的 Rate 指标里 passes 是「条件为真」的次数。对 http_req_failed 来说条件为真
+// 即请求失败，所以真实 k6 导出的全成功场景是 {"rate":0,"passes":0,"fails":882}。
+// 早前把 fails 当失败数，导致 0% 错误率被读成 100%。
+func TestParseSummaryFailedRateUsesPasses(t *testing.T) {
+	raw := []byte(`{"metrics":{
+		"http_reqs":{"type":"counter","values":{"count":882,"rate":176.19}},
+		"http_req_failed":{"type":"rate","values":{"rate":0,"passes":0,"fails":882}},
+		"checks":{"type":"rate","values":{"rate":1,"passes":882,"fails":0}},
+		"http_req_duration":{"type":"trend","values":{"p(95)":10.47,"avg":5.64,"max":13.63,"min":0,"med":5.51}}
+	},"state":{"testRunDurationMs":5006}}`)
+	s, err := ParseSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smp := extract(s, nil)
+	if smp.Failed != 0 {
+		t.Fatalf("failed = %d, want 0", smp.Failed)
+	}
+	agg := Merge([]*Summary{s}, nil, nil)
+	if agg.ErrorRate != 0 || agg.Requests != 882 {
+		t.Fatalf("agg = %+v", agg)
+	}
+}
+
+func TestParseSummaryFailedRateCountsFailures(t *testing.T) {
+	raw := []byte(`{"metrics":{
+		"http_reqs":{"type":"counter","values":{"count":100,"rate":10}},
+		"http_req_failed":{"type":"rate","values":{"rate":0.25,"passes":25,"fails":75}},
+		"http_req_duration":{"type":"trend","values":{"p(95)":10}}
+	},"state":{"testRunDurationMs":10000}}`)
+	s, err := ParseSummary(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smp := extract(s, nil)
+	if smp.Failed != 25 {
+		t.Fatalf("failed = %d, want 25", smp.Failed)
+	}
+}

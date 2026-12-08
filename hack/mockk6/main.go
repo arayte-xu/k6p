@@ -54,6 +54,10 @@ func main() {
 			paused = true
 		}
 	}
+	// 真实 k6 由脚本里的 handleSummary 写摘要，路径通过 SUMMARY_OUT 传入。
+	if summary == "" {
+		summary = os.Getenv("SUMMARY_OUT")
+	}
 	if addr == "" {
 		addr = "127.0.0.1:6565"
 	}
@@ -174,12 +178,23 @@ func (m *mock) status(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPatch:
+		// 同时接受 k6 的 JSON:API 结构和简化的 {"paused":false}。
 		var body struct {
 			Paused *bool `json:"paused"`
+			Data   struct {
+				Attributes struct {
+					Paused *bool `json:"paused"`
+				} `json:"attributes"`
+			} `json:"data"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Paused != nil {
-			m.paused = *body.Paused
+
+		paused := body.Paused
+		if paused == nil {
+			paused = body.Data.Attributes.Paused
+		}
+		if paused != nil {
+			m.paused = *paused
 			if !m.paused {
 				m.started = time.Now()
 			}

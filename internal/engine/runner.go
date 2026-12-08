@@ -70,7 +70,6 @@ func (r *Runner) Start(ctx context.Context, job Job) (*Handle, error) {
 		"run",
 		"--quiet",
 		"--no-color",
-		"--summary-export", summaryPath,
 		"--address", fmt.Sprintf("127.0.0.1:%d", port),
 	}
 	if job.Paused {
@@ -91,6 +90,7 @@ func (r *Runner) Start(ctx context.Context, job Job) (*Handle, error) {
 	env = append(env,
 		"BASE_URL="+job.BaseURL,
 		"RUN_ID="+job.RunID,
+		"SUMMARY_OUT="+summaryPath,
 		"K6_NO_USAGE_REPORT=true",
 	)
 	for k, v := range job.Env {
@@ -175,8 +175,11 @@ func (h *Handle) WaitReady(ctx context.Context, timeout time.Duration) error {
 }
 
 // Unpause 让暂停中的 k6 开始施压。这是 T0 对齐的最后一跳。
+//
+// k6 的 REST 接口是 JSON:API 风格，body 必须是 data.attributes 结构；
+// 直接发 {"paused":false} 会被静默忽略（返回 200 但状态不变），这是一个很容易踩的坑。
 func (h *Handle) Unpause(ctx context.Context) error {
-	body := strings.NewReader(`{"paused":false}`)
+	body := strings.NewReader(`{"data":{"type":"status","id":"default","attributes":{"paused":false}}}`)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, h.baseURL()+"/v1/status", body)
 	if err != nil {
 		return err

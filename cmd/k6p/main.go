@@ -227,6 +227,8 @@ func cmdRun(args []string) int {
 
 	final, err := waitTerminal(ctx, st, run.ID)
 	if err != nil {
+		// 超时或被中断时主动收掉分片，否则 k6 子进程会变成孤儿继续占着端口。
+		_ = target.Stop(run.ID, false)
 		fmt.Fprintln(os.Stderr, "等待执行结束失败:", err)
 		return 2
 	}

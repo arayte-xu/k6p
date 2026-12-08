@@ -13,8 +13,10 @@ func mkSummary(reqs, failed int64, p50, p90, p95, p99, minV, maxV float64) *Summ
 	s.Metrics["http_reqs"] = Metric{Type: "counter", Values: map[string]float64{
 		"count": float64(reqs), "rate": float64(reqs) / 60,
 	}}
+	// 注意方向：k6 的 Rate 指标里 passes 是「条件为真」的次数，对 http_req_failed
+	// 来说条件为真即失败，所以 passes=失败数、fails=成功数。真实 k6 就是这么导出的。
 	s.Metrics["http_req_failed"] = Metric{Type: "rate", Values: map[string]float64{
-		"rate": float64(failed) / math.Max(1, float64(reqs)), "passes": float64(reqs - failed), "fails": float64(failed),
+		"rate": float64(failed) / math.Max(1, float64(reqs)), "passes": float64(failed), "fails": float64(reqs - failed),
 	}}
 	s.Metrics["http_req_duration"] = Metric{Type: "trend", Values: map[string]float64{
 		"avg": (p50 + p95) / 2, "min": minV, "med": p50, "max": maxV,

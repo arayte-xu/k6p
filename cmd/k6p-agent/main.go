@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -87,7 +88,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           agentAuth(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 	}
@@ -323,6 +324,32 @@ func portInUse(p int) bool {
 
 // ---------------------------------------------------------------- heartbeat
 
+// agentAuth 给 Agent 自己的管理接口加共享令牌。控制面下发任务时会带上
+// X-K6P-Agent-Token；不配置则放行，方便单机调试。
+func agentAuth(next http.Handler) http.Handler {
+	want := strings.TrimSpace(os.Getenv("K6P_AGENT_TOKEN"))
+	if want == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := r.Header.Get("X-K6P-Agent-Token")
+		if got == "" {
+			if h := r.Header.Get("Authorization"); len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+				got = strings.TrimSpace(h[7:])
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (a *agent) heartbeatLoop(control string) {
 	control = strings.TrimRight(control, "/")
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -346,6 +373,10 @@ func (a *agent) heartbeatLoop(control string) {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
+		// 控制面若配置了 K6P_AGENT_TOKEN，注册时必须带上，否则 401。
+		if tok := strings.TrimSpace(os.Getenv("K6P_AGENT_TOKEN")); tok != "" {
+			req.Header.Set("X-K6P-Agent-Token", tok)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return

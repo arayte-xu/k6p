@@ -2,15 +2,18 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/ai"
 	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/web"
 )
@@ -20,6 +23,9 @@ type Server struct {
 	store     *store.Store
 	orch      *engine.Orchestrator
 	ai        *ai.Client
+	policy    *policy.Policy
+	apiToken  string
+	agentTok  string
 	version   string
 	k6Version string
 	startedAt time.Time
@@ -27,6 +33,12 @@ type Server struct {
 }
 
 // New 组装 API 服务。
+//
+// 访问控制从环境变量读取，留空即关闭（本地开发零配置）：
+//
+//	K6P_API_TOKEN    控制面 /api/* 的 Bearer Token
+//	K6P_AGENT_TOKEN  Agent 侧 /agent/* 的注册令牌
+//	K6P_PROD_HOSTS   生产域名清单，命中即需 allowProdTest + 审批
 func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, log *slog.Logger) *Server {
 	if log == nil {
 		log = slog.Default()
@@ -35,6 +47,9 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		store:     st,
 		orch:      orch,
 		ai:        ai.NewFromEnv(),
+		policy:    policy.FromEnv(),
+		apiToken:  strings.TrimSpace(os.Getenv("K6P_API_TOKEN")),
+		agentTok:  strings.TrimSpace(os.Getenv("K6P_AGENT_TOKEN")),
 		version:   version,
 		k6Version: k6Version,
 		startedAt: time.Now(),
@@ -69,6 +84,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agents", s.listAgents)
 	mux.HandleFunc("POST /api/v1/estimate", s.estimate)
 	mux.HandleFunc("GET /api/v1/audit", s.listAudit)
+	mux.HandleFunc("GET /api/v1/policy", s.getPolicy)
 
 	// AI 能力
 	mux.HandleFunc("GET /api/v1/ai/status", s.aiStatus)
@@ -101,12 +117,64 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		if !s.authorized(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="k6p"`)
+			writeErr(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
+			return
+		}
+
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		if !strings.HasPrefix(r.URL.Path, "/api/v1/runs/") || !strings.HasSuffix(r.URL.Path, "/stream") {
 			s.log.Debug("http", "method", r.Method, "path", r.URL.Path, "dur", time.Since(start).String())
 		}
 	})
+}
+
+// authorized 判断请求是否带着正确的令牌。
+//
+// /healthz 与静态资源永远放行，否则控制台自己都打不开；/agent/* 用独立的
+// agent 令牌，避免把控制面令牌发给每一台压测机。对应令牌未配置时不设防，
+// 方便本地直接 go run。
+func (s *Server) authorized(r *http.Request) bool {
+	path := r.URL.Path
+	switch {
+	case path == "/healthz":
+		return true
+	case strings.HasPrefix(path, "/agent/"):
+		if s.agentTok == "" {
+			return true
+		}
+		got := r.Header.Get("X-K6P-Agent-Token")
+		if got == "" {
+			got = bearerToken(r)
+		}
+		return equalToken(got, s.agentTok)
+	case strings.HasPrefix(path, "/api/"):
+		if s.apiToken == "" {
+			return true
+		}
+		got := bearerToken(r)
+		if got == "" {
+			// EventSource 不能自定义 header，SSE 允许走 query 参数。
+			got = r.URL.Query().Get("token")
+		}
+		return equalToken(got, s.apiToken)
+	default:
+		return true
+	}
+}
+
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > 7 && strings.EqualFold(h[:7], "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return r.Header.Get("X-K6P-Token")
+}
+
+func equalToken(got, want string) bool {
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 func (s *Server) staticHandler() http.Handler {

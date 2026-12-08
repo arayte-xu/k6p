@@ -27,6 +27,10 @@ type Spec struct {
 	Thresholds  []Threshold       `json:"thresholds,omitempty"`
 	SLO         *SLO              `json:"slo,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
+
+	// AllowProdTest 是「允许压生产」的显式声明。默认 false。
+	// 平台侧的准入策略会拿它和 K6P_PROD_HOSTS 一起判断，两者都在才放行。
+	AllowProdTest bool `json:"allowProdTest,omitempty"`
 }
 
 // Target 是被测服务入口。baseUrl 必须通过环境变量注入，禁止硬编码域名。

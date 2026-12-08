@@ -8,6 +8,7 @@ import (
 
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -237,6 +238,10 @@ type startRunRequest struct {
 	Shards      int    `json:"shards"`
 	BaseURL     string `json:"baseUrl"`
 	TriggeredBy string `json:"triggeredBy"`
+	// 生产目标的审批凭据，只在目标命中生产清单时才需要。
+	ApprovedBy string `json:"approvedBy"`
+	Ticket     string `json:"ticket"`
+	Reason     string `json:"reason"`
 }
 
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
@@ -271,6 +276,17 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 生产准入：命中 K6P_PROD_HOSTS 时，必须 spec.allowProdTest + 审批信息双到。
+	if err := s.policy.CheckTarget(&spec, &policy.Approval{
+		ApprovedBy: req.ApprovedBy,
+		Ticket:     req.Ticket,
+		Reason:     req.Reason,
+	}); err != nil {
+		s.audit(r, "run.denied", req.ScenarioID, err.Error())
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+
 	run := &store.Run{
 		ScenarioID:   sc.ID,
 		ScenarioName: sc.Name,
@@ -297,6 +313,9 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", sc.ID, shards))
+	if req.ApprovedBy != "" {
+		s.audit(r, "run.approved", run.ID, fmt.Sprintf("by=%s ticket=%s", req.ApprovedBy, req.Ticket))
+	}
 	writeJSON(w, http.StatusCreated, run)
 }
 
@@ -499,6 +518,16 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// getPolicy 把当前生效的准入策略告诉前端，方便在界面上提示「生产保护已开启」。
+func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"prodHosts":       s.policy.ProdHosts,
+		"prodGuardActive": len(s.policy.ProdHosts) > 0,
+		"apiAuth":         s.apiToken != "",
+		"agentAuth":       s.agentTok != "",
+	})
 }
 
 // ---------------------------------------------------------------- ai

@@ -18,19 +18,41 @@ const state = {
 
 /* ------------------------------------------------------------------ 基础 */
 
+/* 控制面开了 K6P_API_TOKEN 时，令牌存在 localStorage，所有请求带上。 */
+function token() {
+  try { return localStorage.getItem('k6p.token') || ''; } catch (e) { return ''; }
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    ...opts,
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-  });
+  const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  const t = token();
+  if (t) headers['Authorization'] = 'Bearer ' + t;
+  const res = await fetch(path, { ...opts, headers });
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = { raw: text }; }
+  if (res.status === 401) {
+    askToken();
+    throw new Error('需要访问令牌');
+  }
   if (!res.ok) {
     const msg = (data && (data.error || data.message)) || res.status + ' ' + res.statusText;
     throw new Error(msg);
   }
   return data;
+}
+
+/* 令牌输入：只在 401 后弹出，避免每次打开控制台都打扰。 */
+let tokenPrompting = false;
+function askToken() {
+  if (tokenPrompting) return;
+  tokenPrompting = true;
+  const v = window.prompt('控制面已开启访问控制，请输入 API Token：', token());
+  tokenPrompting = false;
+  if (v != null) {
+    try { localStorage.setItem('k6p.token', v.trim()); } catch (e) { /* 隐私模式忽略 */ }
+    location.reload();
+  }
 }
 
 function toast(msg, isError = false) {
@@ -119,13 +141,22 @@ async function route(view, id) {
 
 async function renderDash() {
   app.innerHTML = `<div class="muted">加载中…</div>`;
-  let stats = {}, runs = [];
+  let stats = {}, runs = [], policy = {};
   try {
-    [stats, runs] = await Promise.all([api('/api/v1/stats'), api('/api/v1/runs')]);
+    [stats, runs, policy] = await Promise.all([
+      api('/api/v1/stats'), api('/api/v1/runs'), api('/api/v1/policy'),
+    ]);
   } catch (e) {
     app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
     return;
   }
+
+  const guards = [];
+  if (policy.prodGuardActive) {
+    guards.push(`<span class="tag doubtful">生产保护已开启</span><span class="muted">${esc((policy.prodHosts || []).join(', '))}</span>`);
+  }
+  if (policy.apiAuth) guards.push(`<span class="tag pass">访问控制</span>`);
+  if (policy.agentAuth) guards.push(`<span class="tag pass">Agent 令牌</span>`);
 
   app.innerHTML = `
     <div class="grid cols-4" style="margin-bottom:16px">
@@ -134,6 +165,7 @@ async function renderDash() {
       <div class="card"><h3>达标 / 未达标</h3><div class="kpi">${fmt(stats.passed)}<small>/ ${fmt(stats.failed)}</small></div></div>
       <div class="card"><h3>正在运行</h3><div class="kpi">${fmt(stats.activeRuns)}</div></div>
     </div>
+    ${guards.length ? `<div class="card"><h3>安全策略</h3><div class="row">${guards.join('')}</div></div>` : ''}
 
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:8px">
@@ -388,15 +420,33 @@ async function startRunDialog(scenarioId) {
   const baseUrl = prompt('目标地址（留空则用环境变量 K6P_BASE_URL）：', '');
   if (baseUrl === null) return;
 
+  // 目标看起来像生产（或命中平台的生产清单）时，先要审批信息再提交。
+  const body = {
+    scenarioId,
+    shards: parseInt(shards, 10) || 1,
+    baseUrl: baseUrl.trim(),
+    triggeredBy: 'console',
+  };
+  let policy = {};
+  try { policy = await api('/api/v1/policy'); } catch (e) { policy = {}; }
+  const host = (baseUrl.trim().match(/^https?:\/\/([^/:]+)/i) || [])[1] || '';
+  const isProd = (policy.prodHosts || []).some(p => (
+    p.startsWith('*.') ? host.endsWith(p.slice(1)) || host === p.slice(2) : host === p
+  ));
+  if (isProd || /(^|\\.)prod(\\.|$)|-prod\\./.test(host)) {
+    if (!confirm(`目标 ${host} 看起来是生产环境。继续需要审批记录，是否继续？`)) return;
+    const by = prompt('审批人：', '');
+    if (!by) return;
+    const ticket = prompt('工单号：', '');
+    if (!ticket) return;
+    body.approvedBy = by.trim();
+    body.ticket = ticket.trim();
+  }
+
   try {
     const run = await api('/api/v1/runs', {
       method: 'POST',
-      body: JSON.stringify({
-        scenarioId,
-        shards: parseInt(shards, 10) || 1,
-        baseUrl: baseUrl.trim(),
-        triggeredBy: 'console',
-      }),
+      body: JSON.stringify(body),
     });
     toast('已发起 ' + run.ID.slice(0, 8));
     navigate('#/run/' + run.ID);
@@ -541,7 +591,10 @@ function renderEvents(insights) {
 
 function connectStream(runId) {
   closeStream();
-  const es = new EventSource('/api/v1/runs/' + encodeURIComponent(runId) + '/stream');
+  // EventSource 不能自定义 header，令牌走 query 参数。
+  const t = token();
+  const url = '/api/v1/runs/' + encodeURIComponent(runId) + '/stream' + (t ? '?token=' + encodeURIComponent(t) : '');
+  const es = new EventSource(url);
   state.es = es;
 
   es.addEventListener('status', ev => {

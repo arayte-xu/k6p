@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -288,6 +289,10 @@ func (h *RemoteHandle) call(ctx context.Context, method, suffix string, body []b
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	// Agent 侧若配置了 K6P_AGENT_TOKEN，所有管理调用都要带同一个令牌。
+	if tok := strings.TrimSpace(os.Getenv("K6P_AGENT_TOKEN")); tok != "" {
+		req.Header.Set("X-K6P-Agent-Token", tok)
 	}
 
 	resp, err := h.client.Do(req)

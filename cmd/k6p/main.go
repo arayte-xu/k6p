@@ -19,6 +19,7 @@ import (
 
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -153,6 +154,8 @@ func cmdRun(args []string) int {
 	timeout := fs.Duration("timeout", 30*time.Minute, "整体超时")
 	keep := fs.Bool("keep", false, "保留工作目录")
 	k6Bin := fs.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
+	approvedBy := fs.String("approved-by", "", "生产压测审批人（目标命中 K6P_PROD_HOSTS 时必填）")
+	ticket := fs.String("ticket", "", "生产压测工单号（同上）")
 	_ = fs.Parse(args)
 
 	if *file == "" {
@@ -183,6 +186,11 @@ func cmdRun(args []string) int {
 	if _, err := engine.ResolveBaseURL(spec); err != nil {
 		fmt.Fprintln(os.Stderr, "目标地址缺失:", err)
 		fmt.Fprintln(os.Stderr, "请用 -base-url 指定，或在环境里设置 K6P_BASE_URL")
+		return 2
+	}
+	// 和生产环境同一套准入规则：CLI 不能绕过生产门禁。
+	if err := policy.FromEnv().CheckTarget(spec, &policy.Approval{ApprovedBy: *approvedBy, Ticket: *ticket}); err != nil {
+		fmt.Fprintln(os.Stderr, "拒绝执行:", err)
 		return 2
 	}
 

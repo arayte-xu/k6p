@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arayte-xu/k6p/internal/ai"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/web"
@@ -18,6 +19,7 @@ import (
 type Server struct {
 	store     *store.Store
 	orch      *engine.Orchestrator
+	ai        *ai.Client
 	version   string
 	k6Version string
 	startedAt time.Time
@@ -32,6 +34,7 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 	return &Server{
 		store:     st,
 		orch:      orch,
+		ai:        ai.NewFromEnv(),
 		version:   version,
 		k6Version: k6Version,
 		startedAt: time.Now(),
@@ -66,6 +69,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/agents", s.listAgents)
 	mux.HandleFunc("POST /api/v1/estimate", s.estimate)
 	mux.HandleFunc("GET /api/v1/audit", s.listAudit)
+
+	// AI 能力
+	mux.HandleFunc("GET /api/v1/ai/status", s.aiStatus)
+	mux.HandleFunc("POST /api/v1/ai/spec", s.aiGenerateSpec)
+	mux.HandleFunc("POST /api/v1/runs/{id}/analyze", s.analyzeRun)
 
 	// Agent 侧接口
 	mux.HandleFunc("POST /agent/v1/heartbeat", s.agentHeartbeat)

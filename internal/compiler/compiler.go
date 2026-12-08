@@ -235,32 +235,34 @@ func (g *gen) writeOptions() {
 
 	switch l.Model {
 	case "constant-vus":
-		g.p("      vus: %d,", l.VUs)
-		g.p("      duration: %s,", jsString(l.Duration))
+		g.p("      vus: Number(__ENV.SHARD_VUS || %d),", l.VUs)
+		g.p("      duration: __ENV.SHARD_DURATION || %s,", jsString(l.Duration))
 	case "ramping-vus":
-		g.p("      startVUs: %d,", l.StartVUs)
-		g.p("      stages: %s,", stagesLiteral(l.Stages))
+		g.p("      startVUs: Number(__ENV.SHARD_START_VUS || %d),", l.StartVUs)
+		g.p("      stages: JSON.parse(__ENV.SHARD_STAGES || %s),", jsString(stagesJSON(l.Stages)))
 	case "constant-arrival-rate":
-		g.p("      rate: %d,", l.Rate)
-		g.p("      timeUnit: %s,", jsString(l.TimeUnit))
-		g.p("      duration: %s,", jsString(l.Duration))
+		g.p("      rate: Number(__ENV.SHARD_RATE || %d),", l.Rate)
+		g.p("      timeUnit: __ENV.SHARD_TIME_UNIT || %s,", jsString(l.TimeUnit))
+		g.p("      duration: __ENV.SHARD_DURATION || %s,", jsString(l.Duration))
 	case "ramping-arrival-rate":
-		g.p("      startRate: %d,", l.StartRate)
-		g.p("      timeUnit: %s,", jsString(l.TimeUnit))
-		g.p("      stages: %s,", stagesLiteral(l.Stages))
+		g.p("      startRate: Number(__ENV.SHARD_START_RATE || %d),", l.StartRate)
+		g.p("      timeUnit: __ENV.SHARD_TIME_UNIT || %s,", jsString(l.TimeUnit))
+		g.p("      stages: JSON.parse(__ENV.SHARD_STAGES || %s),", jsString(stagesJSON(l.Stages)))
 	case "per-vu-iterations":
-		g.p("      vus: %d,", l.VUs)
-		g.p("      iterations: %d,", l.Iterations)
+		g.p("      vus: Number(__ENV.SHARD_VUS || %d),", l.VUs)
+		g.p("      iterations: Number(__ENV.SHARD_ITERATIONS || %d),", l.Iterations)
 	case "shared-iterations":
-		g.p("      vus: %d,", l.VUs)
-		g.p("      iterations: %d,", l.Iterations)
+		g.p("      vus: Number(__ENV.SHARD_VUS || %d),", l.VUs)
+		g.p("      iterations: Number(__ENV.SHARD_ITERATIONS || %d),", l.Iterations)
 	}
 
+	// 负载参数全部可运行时覆盖：同一个脚本按分片注入不同 SHARD_* 值，
+	// 脚本本体因此保持字节级稳定，可被 Agent 按 hash 缓存。
 	if l.PreAllocatedVUs > 0 {
-		g.p("      preAllocatedVUs: %d,", l.PreAllocatedVUs)
+		g.p("      preAllocatedVUs: Number(__ENV.SHARD_PRE_VUS || %d),", l.PreAllocatedVUs)
 	}
 	if l.MaxVUs > 0 {
-		g.p("      maxVUs: %d,", l.MaxVUs)
+		g.p("      maxVUs: Number(__ENV.SHARD_MAX_VUS || %d),", l.MaxVUs)
 	}
 	g.p("      tags: { scenario: 'main' },")
 	g.p("    },")
@@ -681,6 +683,15 @@ func stagesLiteral(stages []model.Stage) string {
 		items = append(items, fmt.Sprintf("{ duration: %s, target: %d }", jsString(s.Duration), s.Target))
 	}
 	return "[" + strings.Join(items, ", ") + "]"
+}
+
+// stagesJSON 输出严格 JSON，供运行时 JSON.parse 使用。
+func stagesJSON(stages []model.Stage) string {
+	b, err := json.Marshal(stages)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
 }
 
 func mapLiteral(m map[string]string) string {

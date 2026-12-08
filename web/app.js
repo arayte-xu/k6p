@@ -260,6 +260,13 @@ async function renderScenarioEditor(id) {
           <label>TestSpec（JSON）</label>
           <textarea id="spec">${esc(JSON.stringify(spec, null, 2))}</textarea>
         </div>
+        <div class="field">
+          <label>用一句话描述需求，让 AI 生成 TestSpec</label>
+          <div class="row">
+            <input id="ai-prompt" style="flex:1" placeholder="例如：登录后查订单列表，50 RPS，p95 控制在 500ms 内">
+            <button class="btn" id="ai-gen">AI 生成</button>
+          </div>
+        </div>
         <div class="row">
           <button class="btn" id="validate">校验</button>
           <button class="btn primary" id="save">保存</button>
@@ -287,6 +294,31 @@ async function renderScenarioEditor(id) {
       throw new Error('JSON 解析失败：' + e.message);
     }
     return { name: document.getElementById('name').value.trim(), spec: parsed };
+  };
+
+  document.getElementById('ai-gen').onclick = async () => {
+    const prompt = document.getElementById('ai-prompt').value.trim();
+    if (!prompt) return toast('先写一句需求', true);
+    const btn = document.getElementById('ai-gen');
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    try {
+      const res = await api('/api/v1/ai/spec', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt,
+          baseUrl: (spec.target && spec.target.baseUrl) || '',
+          name: document.getElementById('name').value.trim(),
+        }),
+      });
+      document.getElementById('spec').value = JSON.stringify(res.spec, null, 2);
+      toast('已生成，先点「校验」确认可编译');
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'AI 生成';
+    }
   };
 
   document.getElementById('validate').onclick = async () => {
@@ -678,7 +710,37 @@ function renderReport(box, rep) {
         </table>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="justify-content:space-between">
+        <h3 style="margin:0">AI 解读</h3>
+        <button class="btn" id="ai-analyze">分析这次结果</button>
+      </div>
+      <div id="ai-text" class="muted" style="margin-top:10px">
+        由模型基于聚合指标给出归因假设与下一步建议。判定结论只由阈值复算决定，不受模型影响。
+      </div>
+    </div>
   `;
+
+  const aiBtn = document.getElementById('ai-analyze');
+  aiBtn.onclick = async () => {
+    const box = document.getElementById('ai-text');
+    aiBtn.disabled = true;
+    aiBtn.textContent = '分析中…';
+    box.className = 'muted';
+    box.textContent = '正在请求模型…';
+    try {
+      const res = await api('/api/v1/runs/' + encodeURIComponent(rep.runId) + '/analyze', { method: 'POST' });
+      box.className = '';
+      box.innerHTML = esc(res.analysis).replace(/\n/g, '<br>');
+    } catch (e) {
+      box.className = 'muted';
+      box.textContent = e.message;
+    } finally {
+      aiBtn.disabled = false;
+      aiBtn.textContent = '分析这次结果';
+    }
+  };
 }
 
 /* ------------------------------------------------------------------ 压测机 */

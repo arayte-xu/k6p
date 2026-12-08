@@ -7,8 +7,10 @@ import (
 	"flag"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,6 +27,7 @@ func main() {
 	workDir := flag.String("work", "runs", "编译产物与分片日志的落盘目录")
 	maxShards := flag.Int("max-shards", 16, "单次执行允许的最大分片数（本机进程数上限）")
 	k6Bin := flag.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
+	agents := flag.String("agents", "", "远程压测机列表，逗号分隔，形如 http://10.0.0.11:9090,http://10.0.0.12:9090")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -69,6 +72,13 @@ func main() {
 	}
 
 	orch := engine.New(st, k6Path, *workDir, *maxShards)
+
+	// 有远程 Agent 时，分片轮转下发；否则全部落在本机进程。
+	if list := parseAgents(*agents); len(list) > 0 {
+		orch.SetAgents(list)
+		log.Info("remote agents configured", "count", len(list))
+	}
+
 	srv := api.New(st, orch, version, k6Version, log)
 
 	httpSrv := &http.Server{
@@ -101,4 +111,21 @@ func main() {
 		log.Error("shutdown", "err", err)
 	}
 	log.Info("bye")
+}
+
+// parseAgents 解析 -agents 参数，ID 用主机部分，便于在 UI 上区分。
+func parseAgents(raw string) []engine.AgentTarget {
+	var out []engine.AgentTarget
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		id := s
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			id = u.Host
+		}
+		out = append(out, engine.AgentTarget{ID: id, URL: s})
+	}
+	return out
 }

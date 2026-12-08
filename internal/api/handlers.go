@@ -501,6 +501,99 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+// ---------------------------------------------------------------- ai
+
+func (s *Server) aiStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available": s.ai.Available(),
+		"model":     s.ai.Model,
+		"baseUrl":   s.ai.BaseURL,
+	})
+}
+
+// aiGenerateSpec 把一句自然语言需求变成可编译的 TestSpec。
+// 产物仍要经过编译器校验，模型说能跑不算数。
+func (s *Server) aiGenerateSpec(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Prompt  string `json:"prompt"`
+		BaseURL string `json:"baseUrl"`
+		Name    string `json:"name"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+	if req.Prompt == "" {
+		writeErr(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+	if !s.ai.Available() {
+		writeErr(w, http.StatusNotImplemented, "AI 未启用：请设置 K6P_AI_KEY（可选 K6P_AI_BASE_URL / K6P_AI_MODEL）")
+		return
+	}
+
+	spec, raw, err := s.ai.GenerateSpec(r.Context(), req.Prompt, req.BaseURL)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if req.Name != "" {
+		spec.Name = req.Name
+	}
+
+	s.audit(r, "ai.spec", "", req.Prompt)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"spec": spec,
+		"raw":  raw,
+	})
+}
+
+// analyzeRun 让模型解读一次执行。只喂聚合数字，不给原始样本，
+// 也不允许它改判定。
+func (s *Server) analyzeRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	shards, _ := s.store.ListShards(r.Context(), id)
+	rep := report.Build(run, shards, nil)
+
+	if !s.ai.Available() {
+		writeErr(w, http.StatusNotImplemented, "AI 未启用：请设置 K6P_AI_KEY")
+		return
+	}
+
+	agg := rep.Aggregate
+	summary := map[string]any{
+		"结论":     rep.Conclusion,
+		"说明":     rep.Headline,
+		"模式":     rep.Mode,
+		"请求总数":   agg.Requests,
+		"平均RPS":  agg.RPS,
+		"错误率":    agg.ErrorRate,
+		"p50":    agg.Overall.P50,
+		"p95":    agg.Overall.P95,
+		"p99":    agg.Overall.P99,
+		"分片有数据": fmt.Sprintf("%d/%d", agg.ShardsOK, agg.Shards),
+		"丢弃迭代":   agg.DroppedIterations,
+		"阈值":     rep.Thresholds,
+		"接口":     rep.Steps,
+	}
+
+	text, err := s.ai.Analyze(r.Context(), summary)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.audit(r, "run.analyze", id, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"analysis":   text,
+		"conclusion": rep.Conclusion,
+	})
+}
+
 // ---------------------------------------------------------------- misc
 
 func defaultStr(v, fallback string) string {

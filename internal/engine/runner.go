@@ -17,18 +17,18 @@ import (
 
 // Job 是一个分片的执行参数。
 type Job struct {
-	RunID      string
-	ShardID    string
-	Index      int
-	Script     string
-	BaseURL    string
-	Env        map[string]string
-	Segment    string
-	SegmentSeq string
-	Dir        string
-	Port       int
-	Paused     bool
-	Duration   time.Duration
+	RunID      string            `json:"runId"`
+	ShardID    string            `json:"shardId"`
+	Index      int               `json:"index"`
+	Script     string            `json:"script"`
+	BaseURL    string            `json:"baseUrl"`
+	Env        map[string]string `json:"env,omitempty"`
+	Segment    string            `json:"segment,omitempty"`
+	SegmentSeq string            `json:"segmentSeq,omitempty"`
+	Dir        string            `json:"dir,omitempty"`
+	Port       int               `json:"port,omitempty"`
+	Paused     bool              `json:"paused"`
+	Duration   time.Duration     `json:"-"`
 }
 
 // Result 是一个分片的执行结果。

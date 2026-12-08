@@ -65,14 +65,15 @@ func TestCompileProducesValidScript(t *testing.T) {
 	// 数据字段的渲染顺序是排序后的，逐个断言而非整行匹配。
 	checks := []string{
 		"executor: \"constant-arrival-rate\"",
-		"rate: 100",
-		"duration: \"5m\"",
-		"preAllocatedVUs: 50",
+		"Number(__ENV.SHARD_RATE || 100)",
+		"__ENV.SHARD_DURATION || \"5m\"",
+		"Number(__ENV.SHARD_PRE_VUS || 50)",
 		"__ENV.BASE_URL + \"/api/login\"",
 		"vars.token = res_login.json(\"data.token\")",
 		"`Bearer ${vars.token}`",
 		"http_req_duration{name:create-order}",
 		"tags: Object.assign({ run_id: __ENV.RUN_ID }",
+		"stepDur[\"login\"].add(res_login.timings.duration)",
 	}
 	for _, w := range checks {
 		if !strings.Contains(out, w) {
@@ -237,8 +238,11 @@ func TestRampingVUS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `{ duration: "2m", target: 100 }`) {
-		t.Errorf("stages not rendered:\n%s", out)
+	if !strings.Contains(out, `\"duration\":\"2m\",\"target\":100`) {
+		t.Errorf("stages not rendered as JSON:\n%s", out)
+	}
+	if !strings.Contains(out, "JSON.parse(__ENV.SHARD_STAGES ||") {
+		t.Errorf("stages should be overridable at runtime:\n%s", out)
 	}
 }
 

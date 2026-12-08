@@ -1,0 +1,318 @@
+// k6p 是面向 CI 的命令行：校验场景、编译脚本、跑一次压测并按阈值决定退出码。
+//
+// 典型用法：
+//
+//	k6p validate -f scenario.json
+//	k6p run -f scenario.json -shards 4 --base-url https://staging.example.com
+//
+// run 的退出码：0 达标，1 未达标，2 执行异常（编译失败、k6 起不来等）。
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/arayte-xu/k6p/internal/compiler"
+	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/report"
+	"github.com/arayte-xu/k6p/internal/store"
+	"github.com/arayte-xu/k6p/pkg/model"
+)
+
+const version = "0.3.0"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+
+	switch os.Args[1] {
+	case "run":
+		os.Exit(cmdRun(os.Args[2:]))
+	case "validate":
+		os.Exit(cmdValidate(os.Args[2:]))
+	case "compile":
+		os.Exit(cmdCompile(os.Args[2:]))
+	case "version", "-v", "--version":
+		fmt.Printf("k6p %s\n", version)
+	case "help", "-h", "--help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `k6p - k6 压测平台命令行
+
+用法:
+  k6p validate -f <spec.json>              校验场景，不执行
+  k6p compile  -f <spec.json> [-o out.js]  只编译出 k6 脚本
+  k6p run      -f <spec.json> [选项]       执行一次压测
+
+run 选项:
+  -shards int        分片数（默认 1）
+  -base-url string   覆盖 target.baseUrl
+  -json              以 JSON 输出完整报告
+  -timeout duration  整体超时（默认 30m）
+  -keep              保留工作目录，便于排查
+
+退出码: 0 达标 / 1 未达标 / 2 执行异常
+`)
+}
+
+func loadSpec(path string) (*model.Spec, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var spec model.Spec
+	if err := json.Unmarshal(b, &spec); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	spec.Normalize()
+	return &spec, nil
+}
+
+func cmdValidate(args []string) int {
+	fs := flag.NewFlagSet("validate", flag.ExitOnError)
+	file := fs.String("f", "", "TestSpec 文件")
+	_ = fs.Parse(args)
+
+	if *file == "" {
+		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+	spec, err := loadSpec(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 2
+	}
+	res, err := compiler.CompileSpec(spec)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "校验失败:", err)
+		return 2
+	}
+	plan, err := engine.BuildPlan(spec, 1)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "分片计划失败:", err)
+		return 2
+	}
+	fmt.Printf("OK  %s\n", spec.Name)
+	fmt.Printf("脚本 sha256 %s\n", res.Hash[:12])
+	fmt.Printf("单分片目标  %d VUs / %d RPS / %s\n", plan.TotalVUs, plan.TotalRPS, time.Duration(plan.DurationMs)*time.Millisecond)
+	return 0
+}
+
+func cmdCompile(args []string) int {
+	fs := flag.NewFlagSet("compile", flag.ExitOnError)
+	file := fs.String("f", "", "TestSpec 文件")
+	out := fs.String("o", "", "输出脚本路径，留空打印到 stdout")
+	_ = fs.Parse(args)
+
+	if *file == "" {
+		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+	spec, err := loadSpec(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 2
+	}
+	script, err := compiler.Compile(spec)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "编译失败:", err)
+		return 2
+	}
+	if *out == "" {
+		fmt.Print(script)
+		return 0
+	}
+	if err := os.WriteFile(*out, []byte(script), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "写入失败:", err)
+		return 2
+	}
+	fmt.Println("已写入", *out)
+	return 0
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	file := fs.String("f", "", "TestSpec 文件")
+	shards := fs.Int("shards", 1, "分片数")
+	baseURL := fs.String("base-url", "", "覆盖 target.baseUrl")
+	asJSON := fs.Bool("json", false, "输出 JSON 报告")
+	timeout := fs.Duration("timeout", 30*time.Minute, "整体超时")
+	keep := fs.Bool("keep", false, "保留工作目录")
+	_ = fs.Parse(args)
+
+	if *file == "" {
+		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	spec, err := loadSpec(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 2
+	}
+	if *baseURL != "" {
+		spec.Target.Override = *baseURL
+	}
+	if _, err := engine.ResolveBaseURL(spec); err != nil {
+		fmt.Fprintln(os.Stderr, "目标地址缺失:", err)
+		fmt.Fprintln(os.Stderr, "请用 -base-url 指定，或在环境里设置 K6P_BASE_URL")
+		return 2
+	}
+
+	workDir, err := os.MkdirTemp("", "k6p-run-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "创建临时目录失败:", err)
+		return 2
+	}
+	if !*keep {
+		defer os.RemoveAll(workDir)
+	}
+
+	st, err := store.Open(filepath.Join(workDir, "k6p.db"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "初始化存储失败:", err)
+		return 2
+	}
+	defer st.Close()
+
+	target := engine.New(st, "", workDir, max(1, *shards))
+
+	run := &store.Run{
+		ScenarioID:   "cli",
+		ScenarioName: spec.Name,
+		Spec:         *spec,
+		Mode:         string(spec.Mode),
+		Env:          spec.Target.Env,
+		TriggeredBy:  "cli",
+	}
+	if err := st.CreateRun(ctx, run); err != nil {
+		fmt.Fprintln(os.Stderr, "创建执行失败:", err)
+		return 2
+	}
+	if err := target.Start(run, *shards); err != nil {
+		fmt.Fprintln(os.Stderr, "启动失败:", err)
+		return 2
+	}
+
+	if !*asJSON {
+		fmt.Printf("执行 %s 已开始：%s，%d 分片\n", run.ID[:8], spec.Name, *shards)
+	}
+
+	final, err := waitTerminal(ctx, st, run.ID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "等待执行结束失败:", err)
+		return 2
+	}
+	shardsRows, _ := st.ListShards(ctx, run.ID)
+	rep := report.Build(final, shardsRows, nil)
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		printReport(rep)
+	}
+
+	switch {
+	case final.Status == store.RunCompleted && rep.Conclusion == store.ConclusionPass:
+		return 0
+	case final.Status == store.RunCompleted || final.Status == store.RunSyncFailed:
+		return 1
+	default:
+		return 1
+	}
+}
+
+func waitTerminal(ctx context.Context, st *store.Store, runID string) (*store.Run, error) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			r, err := st.GetRun(ctx, runID)
+			if err != nil {
+				return nil, err
+			}
+			if r.Status.Terminal() {
+				return r, nil
+			}
+		}
+	}
+}
+
+func printReport(rep *report.Report) {
+	agg := rep.Aggregate
+	fmt.Println()
+	fmt.Println("结论:", conclusionLabel(rep.Conclusion), "-", rep.Headline)
+	fmt.Println()
+	if agg != nil {
+		fmt.Printf("请求 %d · 平均 RPS %.1f · p95 %.0fms · 错误率 %.2f%%\n",
+			agg.Requests, agg.RPS, agg.Overall.P95, agg.ErrorRate*100)
+		fmt.Printf("分片 %d/%d 有数据 · 时长 %.1fs\n", agg.ShardsOK, agg.Shards, agg.DurationMs/1000)
+		if agg.Partial {
+			fmt.Println("警告: 部分分片未产出摘要，结论不可信")
+		}
+	}
+
+	if len(rep.Thresholds) > 0 {
+		fmt.Println()
+		fmt.Println("阈值:")
+		for _, t := range rep.Thresholds {
+			mark := "PASS"
+			if !t.Passed {
+				mark = "FAIL"
+			}
+			fmt.Printf("  [%s] %s %s %s %.2f (实际 %.2f)\n",
+				mark, t.Metric, t.Stat, t.Op, t.Value, t.Actual)
+		}
+	}
+
+	if len(rep.Steps) > 0 {
+		fmt.Println()
+		fmt.Println("接口:")
+		for _, s := range rep.Steps {
+			fmt.Printf("  %-24s 请求 %-8d p95 %-8.0fms 错误率 %.2f%%\n",
+				s.Name, s.Requests, s.P95, s.ErrorRate*100)
+		}
+	}
+	fmt.Println()
+}
+
+func conclusionLabel(c string) string {
+	switch c {
+	case store.ConclusionPass:
+		return "达标"
+	case store.ConclusionFail:
+		return "未达标"
+	default:
+		return "存疑"
+	}
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

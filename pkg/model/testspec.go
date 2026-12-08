@@ -30,9 +30,13 @@ type Spec struct {
 }
 
 // Target 是被测服务入口。baseUrl 必须通过环境变量注入，禁止硬编码域名。
+//
+// Override 是平台层的临时覆盖（例如在 UI 里换一个测试环境地址），
+// 不参与编译，也不会写进脚本。
 type Target struct {
-	BaseURL string `json:"baseUrl"`
-	Env     string `json:"env,omitempty"`
+	BaseURL  string `json:"baseUrl"`
+	Env      string `json:"env,omitempty"`
+	Override string `json:"override,omitempty"`
 }
 
 // Load 直接对齐 k6 的 executor，编译期一对一映射，不做语义转换。
@@ -190,6 +194,27 @@ func ParseDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("empty duration")
 	}
 	return time.ParseDuration(s)
+}
+
+// EffectiveThresholds 返回判定用的阈值。
+//
+// SLO 是简化写法（只填 p95 与错误率），thresholds 是完整写法；
+// 两者都填时以 thresholds 为准，避免出现两套互相矛盾的判据。
+func (s *Spec) EffectiveThresholds() []Threshold {
+	if len(s.Thresholds) > 0 {
+		return s.Thresholds
+	}
+	if s.SLO == nil {
+		return nil
+	}
+	var out []Threshold
+	if s.SLO.P95 > 0 {
+		out = append(out, Threshold{Metric: "http_req_duration", Stat: "p95", Op: "<", Value: s.SLO.P95})
+	}
+	if s.SLO.ErrorRate > 0 {
+		out = append(out, Threshold{Metric: "http_req_failed", Stat: "rate", Op: "<", Value: s.SLO.ErrorRate})
+	}
+	return out
 }
 
 // MetricSuffix 把 step id 转成合规的 k6 指标名片段（只保留字母数字，其余转下划线）。

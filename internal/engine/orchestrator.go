@@ -28,11 +28,12 @@ type Orchestrator struct {
 
 	mu     sync.Mutex
 	active map[string]*activeRun
+	agents []AgentTarget
 }
 
 type activeRun struct {
 	mu      sync.Mutex
-	handles []*Handle
+	handles []ShardHandle
 	cancel  context.CancelFunc
 }
 
@@ -56,6 +57,42 @@ func New(st *store.Store, k6Path, workDir string, maxShards int) *Orchestrator {
 
 // Bus 暴露事件总线，供 SSE handler 订阅。
 func (o *Orchestrator) Bus() *Bus { return o.bus }
+
+// SetAgents 设置远程压测机列表。为空时全部分片落在本机进程上。
+//
+// 分片按轮转分配，同一台机器上最多 ceil(shards/agents) 个 k6 进程；
+// 想更精确地均衡，应在发起前用 EstimateCapacity 反算所需台数。
+func (o *Orchestrator) SetAgents(list []AgentTarget) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.agents = append([]AgentTarget(nil), list...)
+}
+
+// Agents 返回当前远程压测机列表。
+func (o *Orchestrator) Agents() []AgentTarget {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]AgentTarget(nil), o.agents...)
+}
+
+// launch 决定第 i 个分片落在哪里：有 Agent 就轮转下发，否则本机多进程。
+func (o *Orchestrator) launch(ctx context.Context, i int, job Job) (ShardHandle, string, error) {
+	o.mu.Lock()
+	agents := append([]AgentTarget(nil), o.agents...)
+	o.mu.Unlock()
+
+	if len(agents) == 0 {
+		job.Port = 6565 + i
+		h, err := o.runner.Start(ctx, job)
+		return h, "", err
+	}
+
+	target := agents[i%len(agents)]
+	job.Port = 0 // 端口由 Agent 分配
+	l := &RemoteLauncher{Target: target}
+	h, err := l.Launch(ctx, job)
+	return h, target.ID, err
+}
 
 // Start 异步发起一次执行，立即返回。
 func (o *Orchestrator) Start(run *store.Run, shardCount int) error {
@@ -90,7 +127,7 @@ func (o *Orchestrator) Stop(runID string, graceful bool) error {
 	}
 
 	ar.mu.Lock()
-	handles := append([]*Handle(nil), ar.handles...)
+	handles := append([]ShardHandle(nil), ar.handles...)
 	ar.mu.Unlock()
 
 	for _, h := range handles {
@@ -174,7 +211,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 
 	// 4. 拉起全部分片，先暂停。
 	o.setStatus(ctx, run.ID, store.RunProvisioning, "")
-	handles := make([]*Handle, 0, len(plan.Shards))
+	handles := make([]ShardHandle, 0, len(plan.Shards))
 	startFails := 0
 	for i, sp := range plan.Shards {
 		dir := filepath.Join(o.workDir, run.ID, fmt.Sprintf("shard-%02d", i))
@@ -188,10 +225,9 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 			Segment:    sp.Segment,
 			SegmentSeq: sp.SegmentSeq,
 			Dir:        dir,
-			Port:       6565 + i,
 			Paused:     true,
 		}
-		h, err := o.runner.Start(ctx, job)
+		h, agentID, err := o.launch(ctx, i, job)
 		if err != nil {
 			startFails++
 			shards[i].Status = "failed"
@@ -199,6 +235,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 			_ = o.store.UpdateShard(ctx, &shards[i])
 			continue
 		}
+		shards[i].AgentID = agentID
 		shards[i].Status = "starting"
 		now := time.Now().UTC()
 		shards[i].StartedAt = &now
@@ -242,7 +279,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	o.collect(ctx, run, shards, results, startFails)
 }
 
-func (o *Orchestrator) waitAllReady(ctx context.Context, handles []*Handle) bool {
+func (o *Orchestrator) waitAllReady(ctx context.Context, handles []ShardHandle) bool {
 	var (
 		wg    sync.WaitGroup
 		mu    sync.Mutex
@@ -250,7 +287,7 @@ func (o *Orchestrator) waitAllReady(ctx context.Context, handles []*Handle) bool
 	)
 	for _, h := range handles {
 		wg.Add(1)
-		go func(h *Handle) {
+		go func(h ShardHandle) {
 			defer wg.Done()
 			if err := h.WaitReady(ctx, 45*time.Second); err != nil {
 				mu.Lock()
@@ -264,7 +301,7 @@ func (o *Orchestrator) waitAllReady(ctx context.Context, handles []*Handle) bool
 }
 
 // unpauseTogether 让所有分片在同一时刻开始施压，误差控制在毫秒级。
-func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []*Handle) error {
+func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []ShardHandle) error {
 	t0 := time.Now().Add(300 * time.Millisecond)
 
 	var (
@@ -274,7 +311,7 @@ func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []*Handle) e
 	)
 	for _, h := range handles {
 		wg.Add(1)
-		go func(h *Handle) {
+		go func(h ShardHandle) {
 			defer wg.Done()
 			if d := time.Until(t0); d > 0 {
 				time.Sleep(d)
@@ -294,12 +331,12 @@ func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []*Handle) e
 }
 
 // watch 每 2 秒抓一次实时指标，跑规则判定，直到全部分片退出。
-func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []*Handle, shards []store.Shard) []*Result {
+func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []ShardHandle, shards []store.Shard) []*Result {
 	results := make([]*Result, len(handles))
 	var wg sync.WaitGroup
 	for i, h := range handles {
 		wg.Add(1)
-		go func(i int, h *Handle) {
+		go func(i int, h ShardHandle) {
 			defer wg.Done()
 			results[i] = h.Wait()
 		}(i, h)
@@ -386,7 +423,7 @@ type liveSnapshot struct {
 	DroppedIterations int64     `json:"droppedIterations"`
 }
 
-func (o *Orchestrator) snapshotAll(ctx context.Context, handles []*Handle) *liveSnapshot {
+func (o *Orchestrator) snapshotAll(ctx context.Context, handles []ShardHandle) *liveSnapshot {
 	agg := &liveSnapshot{At: time.Now()}
 	var failed float64
 	got := false

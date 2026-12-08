@@ -1,0 +1,142 @@
+package store
+
+import (
+	"time"
+
+	"github.com/arayte-xu/k6p/pkg/model"
+)
+
+// RunStatus 是执行状态机的状态，见设计文档 §5.5。
+type RunStatus string
+
+// 状态机取值。终态不可再迁移。
+const (
+	RunPending      RunStatus = "pending"
+	RunQueued       RunStatus = "queued"
+	RunProvisioning RunStatus = "provisioning"
+	RunSyncing      RunStatus = "syncing"
+	RunRunning      RunStatus = "running"
+	RunCompleted    RunStatus = "completed"
+	RunFailed       RunStatus = "failed"
+	RunSyncFailed   RunStatus = "sync_failed"
+	RunAborted      RunStatus = "aborted"
+	RunOrphaned     RunStatus = "orphaned"
+)
+
+// Terminal 判断是否终态。
+func (s RunStatus) Terminal() bool {
+	switch s {
+	case RunCompleted, RunFailed, RunSyncFailed, RunAborted, RunOrphaned:
+		return true
+	}
+	return false
+}
+
+// 结论取值。doubtful 表示数据缺失或压测机自身成为瓶颈，结论不可信。
+const (
+	ConclusionPass     = "pass"
+	ConclusionFail     = "fail"
+	ConclusionDoubtful = "doubtful"
+)
+
+// Scenario 是一个可复用的压测场景。
+type Scenario struct {
+	ID          string
+	ProjectID   string
+	Name        string
+	Spec        model.Spec
+	SpecVersion int
+	Mode        string
+	Tags        map[string]string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// Run 是一次执行。Spec 是发起时的快照，改场景不影响历史执行。
+type Run struct {
+	ID            string
+	ScenarioID    string
+	ScenarioName  string
+	Spec          model.Spec
+	Status        RunStatus
+	Mode          string
+	Env           string
+	PlannedVUs    int
+	PlannedRPS    int
+	AgentCount    int
+	Conclusion    string
+	BaselineRunID string
+	TriggeredBy   string
+	Error         string
+	CreatedAt     time.Time
+	StartedAt     *time.Time
+	EndedAt       *time.Time
+}
+
+// Shard 是一个执行分片，对应一台 Agent 上的一个 k6 进程。
+type Shard struct {
+	ID          string
+	RunID       string
+	Seq         int
+	AgentID     string
+	Segment     string
+	Target      string
+	Status      string
+	ExitCode    int
+	SummaryJSON string
+	Error       string
+	StartedAt   *time.Time
+	EndedAt     *time.Time
+}
+
+// Agent 是压测机上的守护进程。
+type Agent struct {
+	ID            string
+	Hostname      string
+	Labels        map[string]string
+	CPUCores      int
+	MemMB         int
+	NetMbps       int
+	MaxVU         int
+	K6Versions    []string
+	Status        string
+	LastHeartbeat time.Time
+	RegisteredAt  time.Time
+}
+
+// Online 判断心跳是否在有效期（15s 超时，设计文档 §5.5）。
+func (a Agent) Online(now time.Time) bool {
+	return now.Sub(a.LastHeartbeat) < 15*time.Second
+}
+
+// Insight 是执行过程中自动识别的事件（拐点、错误突增、客户端瓶颈）。
+type Insight struct {
+	ID        string
+	RunID     string
+	Type      string
+	Severity  string
+	Title     string
+	Detail    string
+	OffsetSec int
+	CreatedAt time.Time
+}
+
+// 洞察类型。
+const (
+	InsightCapacityBreak = "capacity_break"
+	InsightErrorSpike    = "error_spike"
+	InsightClientBottle  = "client_bottleneck"
+	InsightDropped       = "dropped_iterations"
+	InsightConfig        = "config"
+)
+
+// Audit 是一条审计记录。
+type Audit struct {
+	ID        string
+	Actor     string
+	Action    string
+	Target    string
+	Detail    string
+	IP        string
+	CreatedAt time.Time
+}

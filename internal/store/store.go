@@ -1,0 +1,223 @@
+// Package store 提供 k6p 的持久化能力。
+//
+// 默认用 SQLite（modernc.org/sqlite，纯 Go 实现，无 CGO），开箱即跑；
+// 生产环境可换 PostgreSQL，repository 方法按 SQL 标准写，只有少量方言差异。
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store 是持久化入口。
+type Store struct {
+	db *sql.DB
+}
+
+// Open 打开数据库并执行迁移。dsn 为空时落在当前目录的 k6p.db。
+func Open(dsn string) (*Store, error) {
+	if dsn == "" {
+		dsn = "k6p.db"
+	}
+
+	if !strings.HasPrefix(dsn, "file:") && dsn != ":memory:" {
+		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("store: create data dir: %w", err)
+			}
+		}
+		dsn = "file:" + dsn
+	}
+	if dsn != ":memory:" && !strings.Contains(dsn, "_pragma") {
+		dsn += "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	// SQLite 同一时刻只允许一个写事务，连接数压到 1 反而更稳。
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		return nil, fmt.Errorf("store: ping: %w", err)
+	}
+
+	s := &Store{db: db}
+	if err := s.migrate(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close 关闭数据库。
+func (s *Store) Close() error { return s.db.Close() }
+
+// DB 暴露底层句柄，供测试或运维查询使用。
+func (s *Store) DB() *sql.DB { return s.db }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS scenario (
+    id            TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL DEFAULT 'default',
+    name          TEXT NOT NULL,
+    spec_json     TEXT NOT NULL,
+    spec_version  INTEGER NOT NULL DEFAULT 1,
+    mode          TEXT NOT NULL DEFAULT 'load',
+    tags_json     TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scenario_project ON scenario(project_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS test_run (
+    id               TEXT PRIMARY KEY,
+    scenario_id      TEXT NOT NULL,
+    scenario_name    TEXT NOT NULL,
+    spec_json        TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    mode             TEXT NOT NULL DEFAULT 'load',
+    env              TEXT NOT NULL DEFAULT '',
+    planned_vus      INTEGER NOT NULL DEFAULT 0,
+    planned_rps      INTEGER NOT NULL DEFAULT 0,
+    agent_count      INTEGER NOT NULL DEFAULT 0,
+    conclusion       TEXT NOT NULL DEFAULT '',
+    baseline_run_id  TEXT NOT NULL DEFAULT '',
+    triggered_by     TEXT NOT NULL DEFAULT 'ui',
+    error            TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL,
+    started_at       TEXT NOT NULL DEFAULT '',
+    ended_at         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_run_scenario ON test_run(scenario_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_run_status ON test_run(status);
+
+CREATE TABLE IF NOT EXISTS test_run_shard (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL,
+    seq           INTEGER NOT NULL DEFAULT 0,
+    agent_id      TEXT NOT NULL DEFAULT '',
+    segment       TEXT NOT NULL DEFAULT '',
+    target        TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    exit_code     INTEGER NOT NULL DEFAULT 0,
+    summary_json  TEXT NOT NULL DEFAULT '',
+    error         TEXT NOT NULL DEFAULT '',
+    started_at    TEXT NOT NULL DEFAULT '',
+    ended_at      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_shard_run ON test_run_shard(run_id, seq);
+
+CREATE TABLE IF NOT EXISTS agent (
+    id             TEXT PRIMARY KEY,
+    hostname       TEXT NOT NULL DEFAULT '',
+    labels_json    TEXT NOT NULL DEFAULT '{}',
+    cpu_cores      INTEGER NOT NULL DEFAULT 0,
+    mem_mb         INTEGER NOT NULL DEFAULT 0,
+    net_mbps       INTEGER NOT NULL DEFAULT 0,
+    max_vu         INTEGER NOT NULL DEFAULT 0,
+    k6_versions    TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'online',
+    last_heartbeat TEXT NOT NULL DEFAULT '',
+    registered_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS insight (
+    id          TEXT PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    type        TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'info',
+    title       TEXT NOT NULL DEFAULT '',
+    detail      TEXT NOT NULL DEFAULT '',
+    offset_sec  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_insight_run ON insight(run_id);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id         TEXT PRIMARY KEY,
+    actor      TEXT NOT NULL DEFAULT '',
+    action     TEXT NOT NULL DEFAULT '',
+    target     TEXT NOT NULL DEFAULT '',
+    detail     TEXT NOT NULL DEFAULT '',
+    ip         TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at DESC);
+`
+
+func (s *Store) migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("store: migrate: %w", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- helpers
+
+const timeLayout = time.RFC3339Nano
+
+func nowString() string { return time.Now().UTC().Format(timeLayout) }
+
+func timeString(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(timeLayout)
+}
+
+func timeStringPtr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return timeString(*t)
+}
+
+func parseTime(s string) *time.Time {
+	if s == "" {
+		return nil
+	}
+	t, err := time.Parse(timeLayout, s)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+// NewID 生成短 ID，前缀便于人眼区分实体类型。
+func NewID(prefix string) string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func marshalJSON(v any, fallback string) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fallback
+	}
+	return string(b)
+}
+
+func unmarshalJSON(s string, v any) {
+	if s == "" {
+		return
+	}
+	_ = json.Unmarshal([]byte(s), v)
+}

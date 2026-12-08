@@ -1,0 +1,11 @@
+# 统一行尾，避免 Windows 检出后整个仓库显示为改动
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+
+*.bat text eol=crlf
+*.ps1 text eol=crlf

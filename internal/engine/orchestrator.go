@@ -1,0 +1,572 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/arayte-xu/k6p/internal/compiler"
+	"github.com/arayte-xu/k6p/internal/metrics"
+	"github.com/arayte-xu/k6p/internal/store"
+	"github.com/arayte-xu/k6p/pkg/model"
+)
+
+// Orchestrator 负责把一次执行拆成分片、对齐启动、收集结果并给出结论。
+//
+// P0 阶段分片落在本机（多进程），分布式 Agent 通过同一个 Job/Runner 抽象接入，
+// 编排逻辑不变，只是 Start 的位置从本地进程变成远程任务。
+type Orchestrator struct {
+	store     *store.Store
+	runner    *Runner
+	bus       *Bus
+	workDir   string
+	maxShards int
+
+	mu     sync.Mutex
+	active map[string]*activeRun
+}
+
+type activeRun struct {
+	mu      sync.Mutex
+	handles []*Handle
+	cancel  context.CancelFunc
+}
+
+// New 创建编排器。maxShards 限制单次执行的分片数，<=0 时默认 4。
+func New(st *store.Store, k6Path, workDir string, maxShards int) *Orchestrator {
+	if maxShards <= 0 {
+		maxShards = 4
+	}
+	if workDir == "" {
+		workDir = filepath.Join(os.TempDir(), "k6p-runs")
+	}
+	return &Orchestrator{
+		store:     st,
+		runner:    &Runner{K6Path: k6Path},
+		bus:       NewBus(),
+		workDir:   workDir,
+		maxShards: maxShards,
+		active:    map[string]*activeRun{},
+	}
+}
+
+// Bus 暴露事件总线，供 SSE handler 订阅。
+func (o *Orchestrator) Bus() *Bus { return o.bus }
+
+// Start 异步发起一次执行，立即返回。
+func (o *Orchestrator) Start(run *store.Run, shardCount int) error {
+	if shardCount <= 0 {
+		shardCount = 1
+	}
+	if shardCount > o.maxShards {
+		shardCount = o.maxShards
+	}
+
+	o.mu.Lock()
+	if _, exists := o.active[run.ID]; exists {
+		o.mu.Unlock()
+		return fmt.Errorf("engine: run %s is already active", run.ID)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ar := &activeRun{cancel: cancel}
+	o.active[run.ID] = ar
+	o.mu.Unlock()
+
+	go o.execute(ctx, run, shardCount, ar)
+	return nil
+}
+
+// Stop 停止一次执行。graceful 为 true 时先让 k6 吐完 summary。
+func (o *Orchestrator) Stop(runID string, graceful bool) error {
+	o.mu.Lock()
+	ar, ok := o.active[runID]
+	o.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("engine: run %s is not active", runID)
+	}
+
+	ar.mu.Lock()
+	handles := append([]*Handle(nil), ar.handles...)
+	ar.mu.Unlock()
+
+	for _, h := range handles {
+		h.Stop(graceful)
+	}
+	return nil
+}
+
+// Active 返回当前在跑的执行数。
+func (o *Orchestrator) Active() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.active)
+}
+
+// ActiveRunIDs 返回正在执行的 ID 列表。
+func (o *Orchestrator) ActiveRunIDs() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	out := make([]string, 0, len(o.active))
+	for id := range o.active {
+		out = append(out, id)
+	}
+	return out
+}
+
+func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCount int, ar *activeRun) {
+	defer func() {
+		o.mu.Lock()
+		delete(o.active, run.ID)
+		o.mu.Unlock()
+		ar.cancel()
+	}()
+
+	ctx := parent
+	o.setStatus(ctx, run.ID, store.RunQueued, "")
+
+	// 1. 编译。编译失败说明场景本身有问题，直接失败，不烧压测窗。
+	res, err := compiler.CompileSpec(&run.Spec)
+	if err != nil {
+		o.finishWithError(ctx, run, "compile: "+err.Error())
+		return
+	}
+
+	baseURL, err := ResolveBaseURL(&run.Spec)
+	if err != nil {
+		o.finishWithError(ctx, run, "target: "+err.Error())
+		return
+	}
+
+	// 2. 分片计划。
+	plan, err := BuildPlan(&run.Spec, shardCount)
+	if err != nil {
+		o.finishWithError(ctx, run, "plan: "+err.Error())
+		return
+	}
+
+	// 3. 超时预算：压测时长 + 5 分钟收尾。soak 类长测试不会被 60 分钟卡死。
+	budget := time.Duration(plan.DurationMs)*time.Millisecond + 5*time.Minute
+	if budget < 5*time.Minute {
+		budget = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	shards := make([]store.Shard, len(plan.Shards))
+	for i, sp := range plan.Shards {
+		shards[i] = store.Shard{
+			ID:      store.NewID("shd"),
+			RunID:   run.ID,
+			Seq:     i,
+			Segment: sp.Segment,
+			Target:  sp.Goal,
+			Status:  "pending",
+		}
+	}
+	if err := o.store.CreateShards(ctx, shards); err != nil {
+		o.finishWithError(ctx, run, "persist shards: "+err.Error())
+		return
+	}
+
+	// 4. 拉起全部分片，先暂停。
+	o.setStatus(ctx, run.ID, store.RunProvisioning, "")
+	handles := make([]*Handle, 0, len(plan.Shards))
+	startFails := 0
+	for i, sp := range plan.Shards {
+		dir := filepath.Join(o.workDir, run.ID, fmt.Sprintf("shard-%02d", i))
+		job := Job{
+			RunID:      run.ID,
+			ShardID:    shards[i].ID,
+			Index:      i,
+			Script:     res.Script,
+			BaseURL:    baseURL,
+			Env:        sp.Env,
+			Segment:    sp.Segment,
+			SegmentSeq: sp.SegmentSeq,
+			Dir:        dir,
+			Port:       6565 + i,
+			Paused:     true,
+		}
+		h, err := o.runner.Start(ctx, job)
+		if err != nil {
+			startFails++
+			shards[i].Status = "failed"
+			shards[i].Error = err.Error()
+			_ = o.store.UpdateShard(ctx, &shards[i])
+			continue
+		}
+		shards[i].Status = "starting"
+		now := time.Now().UTC()
+		shards[i].StartedAt = &now
+		_ = o.store.UpdateShard(ctx, &shards[i])
+		handles = append(handles, h)
+	}
+
+	ar.mu.Lock()
+	ar.handles = handles
+	ar.mu.Unlock()
+
+	if len(handles) == 0 {
+		o.finishWithError(ctx, run, "all shards failed to start")
+		return
+	}
+
+	// 5. 就绪屏障：所有分片加载完脚本才允许开跑。
+	o.setStatus(ctx, run.ID, store.RunSyncing, "")
+	if !o.waitAllReady(ctx, handles) {
+		for _, h := range handles {
+			h.Stop(false)
+		}
+		o.finishWithError(ctx, run, "sync failed: not all shards became ready")
+		return
+	}
+
+	// 6. T0 齐发。
+	o.setStatus(ctx, run.ID, store.RunRunning, "")
+	if err := o.unpauseTogether(ctx, handles); err != nil {
+		for _, h := range handles {
+			h.Stop(false)
+		}
+		o.finishWithError(ctx, run, "unpause: "+err.Error())
+		return
+	}
+
+	// 7. 盯盘。
+	results := o.watch(ctx, run, handles, shards)
+
+	// 8. 收尾聚合。
+	o.collect(ctx, run, shards, results, startFails)
+}
+
+func (o *Orchestrator) waitAllReady(ctx context.Context, handles []*Handle) bool {
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		fails int
+	)
+	for _, h := range handles {
+		wg.Add(1)
+		go func(h *Handle) {
+			defer wg.Done()
+			if err := h.WaitReady(ctx, 45*time.Second); err != nil {
+				mu.Lock()
+				fails++
+				mu.Unlock()
+			}
+		}(h)
+	}
+	wg.Wait()
+	return fails == 0
+}
+
+// unpauseTogether 让所有分片在同一时刻开始施压，误差控制在毫秒级。
+func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []*Handle) error {
+	t0 := time.Now().Add(300 * time.Millisecond)
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []string
+	)
+	for _, h := range handles {
+		wg.Add(1)
+		go func(h *Handle) {
+			defer wg.Done()
+			if d := time.Until(t0); d > 0 {
+				time.Sleep(d)
+			}
+			if err := h.Unpause(ctx); err != nil {
+				mu.Lock()
+				errs = append(errs, err.Error())
+				mu.Unlock()
+			}
+		}(h)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		return fmt.Errorf("%d shards failed to unpause: %s", len(errs), strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// watch 每 2 秒抓一次实时指标，跑规则判定，直到全部分片退出。
+func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []*Handle, shards []store.Shard) []*Result {
+	results := make([]*Result, len(handles))
+	var wg sync.WaitGroup
+	for i, h := range handles {
+		wg.Add(1)
+		go func(i int, h *Handle) {
+			defer wg.Done()
+			results[i] = h.Wait()
+		}(i, h)
+	}
+	allDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(allDone)
+	}()
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	var prevP95 float64
+	seen := map[string]bool{}
+	highErrorTicks := 0
+
+	for {
+		select {
+		case <-allDone:
+			return results
+
+		case <-ctx.Done():
+			for _, h := range handles {
+				h.Stop(true)
+			}
+			select {
+			case <-allDone:
+			case <-time.After(15 * time.Second):
+			}
+			return results
+
+		case <-ticker.C:
+			snap := o.snapshotAll(ctx, handles)
+			if snap == nil {
+				continue
+			}
+			o.publish(run.ID, EventMetric, snap)
+
+			// 规则一：压测机打不满目标速率，本轮数据不可信。
+			if snap.DroppedIterations > 0 && !seen["dropped"] {
+				seen["dropped"] = true
+				o.insight(ctx, run.ID, store.InsightDropped, "warn",
+					"压测机未达到目标速率",
+					fmt.Sprintf("dropped_iterations=%d，说明预分配 VU 不足或压测机已饱和，结论可信度降低", snap.DroppedIterations), 0)
+			}
+
+			// 规则二：错误率持续高位。
+			if snap.ErrorRate > 0.05 {
+				highErrorTicks++
+				if highErrorTicks == 3 && !seen["error"] {
+					seen["error"] = true
+					o.insight(ctx, run.ID, store.InsightErrorSpike, "error",
+						"错误率持续超过 5%",
+						fmt.Sprintf("最近 6 秒错误率 %.2f%%，建议检查被测服务日志与依赖状态", snap.ErrorRate*100), 0)
+				}
+			} else {
+				highErrorTicks = 0
+			}
+
+			// 规则三：p95 突增，标记容量拐点。
+			if prevP95 > 0 && snap.P95 > prevP95*2 && snap.P95 > 100 && !seen["break"] {
+				seen["break"] = true
+				o.insight(ctx, run.ID, store.InsightCapacityBreak, "warn",
+					"检测到性能拐点",
+					fmt.Sprintf("p95 从 %.0fms 跃升到 %.0fms（当前 %d VUs，%.0f RPS）",
+						prevP95, snap.P95, snap.VUs, snap.RPS), 0)
+			}
+			if snap.P95 > 0 {
+				prevP95 = snap.P95
+			}
+		}
+	}
+}
+
+// liveSnapshot 是聚合后的实时快照。
+type liveSnapshot struct {
+	At                time.Time `json:"at"`
+	Requests          int64     `json:"requests"`
+	RPS               float64   `json:"rps"`
+	VUs               int       `json:"vus"`
+	P95               float64   `json:"p95"`
+	ErrorRate         float64   `json:"errorRate"`
+	DroppedIterations int64     `json:"droppedIterations"`
+}
+
+func (o *Orchestrator) snapshotAll(ctx context.Context, handles []*Handle) *liveSnapshot {
+	agg := &liveSnapshot{At: time.Now()}
+	var failed float64
+	got := false
+
+	for _, h := range handles {
+		s, err := h.Snapshot(ctx)
+		if err != nil {
+			continue
+		}
+		got = true
+		agg.Requests += s.Requests
+		agg.RPS += s.RPS
+		agg.VUs += s.VUs
+		agg.DroppedIterations += s.DroppedIterations
+		if s.P95 > agg.P95 {
+			agg.P95 = s.P95 // 实时只做趋势，最终值以合并结果为准
+		}
+		failed += s.ErrorRate * float64(s.Requests)
+	}
+	if !got {
+		return nil
+	}
+	if agg.Requests > 0 {
+		agg.ErrorRate = failed / float64(agg.Requests)
+	}
+	return agg
+}
+
+func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []store.Shard, results []*Result, startFails int) {
+	summaries := make([]*metrics.Summary, 0, len(results))
+	missing := make([]string, 0)
+	okCount := 0
+
+	for i, r := range results {
+		if r == nil {
+			continue
+		}
+		idx := i
+		if idx < len(shards) {
+			s := &shards[idx]
+			ended := r.EndedAt.UTC()
+			s.EndedAt = &ended
+			s.ExitCode = r.ExitCode
+			switch {
+			case r.ExitCode == 0 && len(r.Summary) > 0:
+				s.Status = "passed"
+			case len(r.Summary) > 0:
+				s.Status = "threshold_failed"
+			default:
+				s.Status = "failed"
+				s.Error = truncate(r.Stderr, 500)
+			}
+			s.SummaryJSON = string(r.Summary)
+			_ = o.store.UpdateShard(ctx, s)
+
+			if len(r.Summary) == 0 {
+				missing = append(missing, s.ID)
+				continue
+			}
+		}
+
+		summary, err := metrics.ParseSummary(r.Summary)
+		if err != nil {
+			if idx < len(shards) {
+				missing = append(missing, shards[idx].ID)
+			}
+			continue
+		}
+		summaries = append(summaries, summary)
+		okCount++
+	}
+
+	stepIDs := make([]string, 0, len(run.Spec.Flow))
+	for _, s := range run.Spec.Flow {
+		stepIDs = append(stepIDs, s.ID)
+	}
+
+	agg := metrics.Merge(summaries, missing, stepIDs)
+	ths := effectiveThresholds(run)
+	thResults := metrics.EvaluateThresholds(ths, agg)
+	conclusion := metrics.Conclusion(thResults, agg)
+
+	_ = o.store.SetRunConclusion(ctx, run.ID, conclusion, okCount+startFails)
+
+	// 把每个 threshold 的结论也写成洞察，报告里能直接看到哪条没过。
+	for _, tr := range thResults {
+		if tr.Passed {
+			continue
+		}
+		o.insight(ctx, run.ID, store.InsightConfig, "warn",
+			fmt.Sprintf("阈值未达标：%s %s %s %g", tr.Metric, tr.Stat, tr.Op, tr.Value),
+			fmt.Sprintf("实际值 %.2f%s", tr.Actual, suffix(tr.Note)), 0)
+	}
+
+	if len(summaries) == 0 {
+		o.finishWithError(ctx, run, "no shard produced a summary")
+		return
+	}
+
+	status := store.RunCompleted
+	errMsg := ""
+	if len(missing) > 0 {
+		errMsg = fmt.Sprintf("%d/%d shards missing summary", len(missing), len(shards))
+	}
+	_ = o.store.SetRunStatus(ctx, run.ID, status, errMsg)
+	o.publish(run.ID, EventDone, map[string]any{
+		"status":     string(status),
+		"conclusion": conclusion,
+		"aggregate":  agg,
+		"thresholds": thResults,
+	})
+}
+
+func suffix(note string) string {
+	if note == "" {
+		return ""
+	}
+	return "（" + note + "）"
+}
+
+// effectiveThresholds 把 SLO 转成 threshold：SLO 是简化写法，thresholds 是完整写法。
+func effectiveThresholds(run *store.Run) []model.Threshold {
+	return run.Spec.EffectiveThresholds()
+}
+
+func (o *Orchestrator) setStatus(ctx context.Context, runID string, status store.RunStatus, errMsg string) {
+	if err := o.store.SetRunStatus(ctx, runID, status, errMsg); err != nil {
+		return
+	}
+	o.publish(runID, EventStatus, map[string]any{"status": string(status)})
+}
+
+func (o *Orchestrator) finishWithError(ctx context.Context, run *store.Run, msg string) {
+	_ = o.store.SetRunConclusion(ctx, run.ID, store.ConclusionDoubtful, 0)
+	_ = o.store.SetRunStatus(ctx, run.ID, store.RunFailed, msg)
+	o.publish(run.ID, EventDone, map[string]any{
+		"status":     string(store.RunFailed),
+		"conclusion": store.ConclusionDoubtful,
+		"error":      msg,
+	})
+}
+
+func (o *Orchestrator) insight(ctx context.Context, runID, typ, severity, title, detail string, offset int) {
+	in := &store.Insight{
+		RunID: runID, Type: typ, Severity: severity,
+		Title: title, Detail: detail, OffsetSec: offset,
+	}
+	_ = o.store.AddInsight(ctx, in)
+	o.publish(runID, EventInsight, in)
+}
+
+func (o *Orchestrator) publish(runID, typ string, data any) {
+	o.bus.Publish(Event{RunID: runID, Type: typ, At: time.Now(), Data: data})
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// ResolveBaseURL 解析 target.baseUrl。
+//
+// 场景里写的是 ${env.BASE_URL}，实际值来自平台配置：
+// 先查 K6P_BASE_URL，再查 BASE_URL，避免把域名写死进场景。
+func ResolveBaseURL(spec *model.Spec) (string, error) {
+	raw := spec.Target.BaseURL
+	if spec.Target.Override != "" {
+		return spec.Target.Override, nil
+	}
+	if !strings.HasPrefix(raw, "${env.") {
+		return raw, nil
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(raw, "${env."), "}")
+	if v := os.Getenv("K6P_" + name); v != "" {
+		return v, nil
+	}
+	if v := os.Getenv(name); v != "" {
+		return v, nil
+	}
+	return "", fmt.Errorf("environment variable %s is not set (spec.target.baseUrl references %s)", name, raw)
+}

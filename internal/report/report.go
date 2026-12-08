@@ -1,0 +1,133 @@
+// Package report 把一次执行的原始数据组装成「结论先行」的报告。
+package report
+
+import (
+	"strconv"
+	"time"
+
+	"github.com/arayte-xu/k6p/internal/metrics"
+	"github.com/arayte-xu/k6p/internal/store"
+)
+
+// StepSummary 是报告里的单接口一行。
+type StepSummary struct {
+	Name      string  `json:"name"`
+	Requests  int64   `json:"requests"`
+	Failed    int64   `json:"failed"`
+	ErrorRate float64 `json:"errorRate"`
+	P50       float64 `json:"p50"`
+	P95       float64 `json:"p95"`
+	P99       float64 `json:"p99"`
+}
+
+// Report 是一次执行的完整结论。
+type Report struct {
+	RunID       string                   `json:"runId"`
+	ScenarioID  string                   `json:"scenarioId"`
+	Scenario    string                   `json:"scenario"`
+	Mode        string                   `json:"mode"`
+	Status      string                   `json:"status"`
+	Conclusion  string                   `json:"conclusion"`
+	Headline    string                   `json:"headline"`
+	StartedAt   *time.Time               `json:"startedAt,omitempty"`
+	EndedAt     *time.Time               `json:"endedAt,omitempty"`
+	DurationMs  int64                    `json:"durationMs"`
+	Aggregate   *metrics.Aggregate       `json:"aggregate"`
+	Thresholds  []metrics.ThresholdResult `json:"thresholds"`
+	Steps       []StepSummary            `json:"steps"`
+	Shards      []store.Shard            `json:"shards"`
+	Insights    []store.Insight          `json:"insights"`
+	GeneratedAt time.Time                `json:"generatedAt"`
+}
+
+// Build 汇总分片摘要并复算阈值。
+//
+// 判定逻辑放在代码里而不是交给模型：归因结论会进技术决策，必须可复现、可审计。
+func Build(run *store.Run, shards []store.Shard, insights []store.Insight) *Report {
+	summaries := make([]*metrics.Summary, 0, len(shards))
+	missing := make([]string, 0)
+
+	for _, sh := range shards {
+		if sh.SummaryJSON == "" {
+			missing = append(missing, sh.ID)
+			continue
+		}
+		s, err := metrics.ParseSummary([]byte(sh.SummaryJSON))
+		if err != nil {
+			missing = append(missing, sh.ID)
+			continue
+		}
+		summaries = append(summaries, s)
+	}
+
+	stepIDs := make([]string, 0, len(run.Spec.Flow))
+	for _, s := range run.Spec.Flow {
+		stepIDs = append(stepIDs, s.ID)
+	}
+
+	agg := metrics.Merge(summaries, missing, stepIDs)
+	ths := metrics.EvaluateThresholds(run.Spec.EffectiveThresholds(), agg)
+	conclusion := metrics.Conclusion(ths, agg)
+
+	rep := &Report{
+		RunID:       run.ID,
+		ScenarioID:  run.ScenarioID,
+		Scenario:    run.ScenarioName,
+		Mode:        run.Mode,
+		Status:      string(run.Status),
+		Conclusion:  conclusion,
+		StartedAt:   run.StartedAt,
+		EndedAt:     run.EndedAt,
+		DurationMs:  int64(agg.DurationMs),
+		Aggregate:   agg,
+		Thresholds:  ths,
+		Shards:      shards,
+		Insights:    insights,
+		GeneratedAt: time.Now().UTC(),
+	}
+
+	for _, name := range metrics.SortedSteps(agg.ByStep) {
+		st := agg.ByStep[name]
+		rep.Steps = append(rep.Steps, StepSummary{
+			Name:      name,
+			Requests:  st.Requests,
+			Failed:    st.Failed,
+			ErrorRate: st.ErrorRate(),
+			P50:       st.P50,
+			P95:       st.P95,
+			P99:       st.P99,
+		})
+	}
+
+	rep.Headline = headline(rep)
+	return rep
+}
+
+func headline(r *Report) string {
+	switch r.Conclusion {
+	case store.ConclusionPass:
+		return "达标：所有阈值通过"
+	case store.ConclusionFail:
+		for _, t := range r.Thresholds {
+			if !t.Passed {
+				return "未达标：" + t.Metric + " " + t.Stat + " 实际 " + fmtNum(t.Actual) + "，要求 " + t.Op + " " + fmtNum(t.Value)
+			}
+		}
+		return "未达标"
+	default:
+		if r.Aggregate != nil && r.Aggregate.Partial {
+			return "结论存疑：部分分片未产出摘要，数据不完整"
+		}
+		if r.Aggregate != nil && r.Aggregate.DroppedIterations > 0 {
+			return "结论存疑：压测机未能打满目标速率"
+		}
+		return "结论存疑：数据不足以判定"
+	}
+}
+
+func fmtNum(v float64) string {
+	if v == float64(int64(v)) {
+		return strconv.FormatInt(int64(v), 10) + "ms"
+	}
+	return strconv.FormatFloat(v, 'f', 2, 64) + "ms"
+}

@@ -4,11 +4,18 @@
 // 设计约束见 docs/k6-platform-design.md §4。
 package model
 
+import (
+	"fmt"
+	"time"
+)
+
 // Spec 是一份完整的压测场景定义。
 type Spec struct {
 	Version     int               `json:"version"`
 	Name        string            `json:"name"`
 	Description string            `json:"description,omitempty"`
+	Mode        RunMode           `json:"mode,omitempty"`
+	K6Version   string            `json:"k6Version,omitempty"`
 	Target      Target            `json:"target"`
 	Load        Load              `json:"load"`
 	Flow        []Step            `json:"flow"`
@@ -17,6 +24,7 @@ type Spec struct {
 	Setup       *Hook             `json:"setup,omitempty"`
 	Teardown    *Hook             `json:"teardown,omitempty"`
 	Thresholds  []Threshold       `json:"thresholds,omitempty"`
+	SLO         *SLO              `json:"slo,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
 }
 
@@ -27,8 +35,24 @@ type Target struct {
 }
 
 // Load 直接对齐 k6 的 executor，编译期一对一映射，不做语义转换。
+//
+// 六种 executor 各自需要不同字段，这里全部平铺，编译器按 model 取用：
+//
+//	constant-vus          vus, duration
+//	ramping-vus           stages, startVUs
+//	constant-arrival-rate rate, timeUnit, duration, preAllocatedVUs, maxVUs
+//	ramping-arrival-rate  startRate, timeUnit, stages, preAllocatedVUs, maxVUs
+//	per-vu-iterations     vus, iterations
+//	shared-iterations     vus, iterations
 type Load struct {
 	Model           string     `json:"model"`
+	Duration        string     `json:"duration,omitempty"`
+	VUs             int        `json:"vus,omitempty"`
+	StartVUs        int        `json:"startVUs,omitempty"`
+	Iterations      int        `json:"iterations,omitempty"`
+	Rate            int        `json:"rate,omitempty"`
+	StartRate       int        `json:"startRate,omitempty"`
+	TimeUnit        string     `json:"timeUnit,omitempty"`
 	Stages          []Stage    `json:"stages,omitempty"`
 	PreAllocatedVUs int        `json:"preAllocatedVUs,omitempty"`
 	MaxVUs          int        `json:"maxVUs,omitempty"`
@@ -63,7 +87,7 @@ type Step struct {
 // Extract 从上一步响应里提取变量，供后续步骤引用。
 type Extract struct {
 	Var  string `json:"var"`
-	From string `json:"from"`
+	From string `json:"from"` // json | header | regex
 	Expr string `json:"expr"`
 }
 
@@ -75,16 +99,16 @@ type Check struct {
 
 // DataSet 是参数化数据源。
 type DataSet struct {
-	Source   string `json:"source"`
-	File     string `json:"file"`
-	Strategy string `json:"strategy"`
+	Source   string `json:"source"`   // csv | json
+	File     string `json:"file"`     // 相对路径，运行时由 DATA_FILE 指向
+	Strategy string `json:"strategy"` // per-vu-row | random | sequential
 }
 
 // Signer 是声明式签名配置，密钥只引用 secretRef，不落明文。
 type Signer struct {
-	Algo      string            `json:"algo"`
-	SecretRef string            `json:"secretRef"`
-	Template  string            `json:"template"`
+	Algo      string            `json:"algo"`      // hmac-sha256 | md5-concat | rsa-sha256
+	SecretRef string            `json:"secretRef"` // 密钥库引用，运行时解析成 SIGN_SECRET
+	Template  string            `json:"template"`  // 待签名原文，${x} 从 ENV.SIGN_X 取
 	Headers   map[string]string `json:"headers,omitempty"`
 }
 
@@ -106,6 +130,7 @@ type Threshold struct {
 // RunMode 对应设计文档 §5.8 的四类测试，判据与配额各不相同。
 type RunMode string
 
+// 四类压测。load 是默认值。
 const (
 	ModeLoad   RunMode = "load"
 	ModeStress RunMode = "stress"
@@ -115,6 +140,53 @@ const (
 
 // SLO 由场景手工填写，不接外部 SLO 平台，也不从历史数据推断。
 type SLO struct {
-	P95       float64 `json:"p95"`
-	ErrorRate float64 `json:"errorRate"`
+	P95       float64 `json:"p95"`       // 毫秒
+	ErrorRate float64 `json:"errorRate"` // 0~1
+}
+
+// Normalize 补齐默认值，保证下游拿到的是可直接使用的 Spec。
+func (s *Spec) Normalize() {
+	if s.Version == 0 {
+		s.Version = 1
+	}
+	if s.Mode == "" {
+		s.Mode = ModeLoad
+	}
+	if s.Load.TimeUnit == "" {
+		s.Load.TimeUnit = "1s"
+	}
+	if s.Load.Model == "" {
+		s.Load.Model = "constant-vus"
+	}
+	if s.Data != nil && s.Data.Strategy == "" {
+		s.Data.Strategy = "per-vu-row"
+	}
+	if s.Signer != nil && s.Signer.Algo == "" {
+		s.Signer.Algo = "hmac-sha256"
+	}
+}
+
+// TotalDuration 返回负载模型的名义总时长，用于配额校验与 soak 判据。
+// 无法推断时（迭代型）返回 0。
+func (l Load) TotalDuration() time.Duration {
+	if l.Duration != "" {
+		if d, err := ParseDuration(l.Duration); err == nil {
+			return d
+		}
+	}
+	var total time.Duration
+	for _, st := range l.Stages {
+		if d, err := ParseDuration(st.Duration); err == nil {
+			total += d
+		}
+	}
+	return total
+}
+
+// ParseDuration 解析 k6 风格时长（60s / 5m / 2h），并兼容纯数字（按秒）。
+func ParseDuration(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	return time.ParseDuration(s)
 }

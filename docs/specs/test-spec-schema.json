@@ -9,6 +9,16 @@
     "version": { "type": "integer", "minimum": 1 },
     "name": { "type": "string", "minLength": 1 },
     "description": { "type": "string" },
+    "mode": {
+      "type": "string",
+      "enum": ["load", "stress", "soak", "spike"],
+      "default": "load",
+      "description": "测试类型，决定判据与配额（设计文档 §5.8）"
+    },
+    "k6Version": {
+      "type": "string",
+      "description": "指定 k6 版本，Agent 找不到时拒绝执行而不是自动降级（§5.7）"
+    },
     "target": {
       "type": "object",
       "required": ["baseUrl"],
@@ -50,6 +60,13 @@
             }
           }
         },
+        "duration": { "type": "string", "description": "constant-vus / constant-arrival-rate 的固定时长" },
+        "vus": { "type": "integer", "minimum": 1 },
+        "startVUs": { "type": "integer", "minimum": 0 },
+        "iterations": { "type": "integer", "minimum": 1 },
+        "rate": { "type": "integer", "minimum": 1 },
+        "startRate": { "type": "integer", "minimum": 0 },
+        "timeUnit": { "type": "string", "default": "1s" },
         "preAllocatedVUs": { "type": "integer", "minimum": 0 },
         "maxVUs": { "type": "integer", "minimum": 0 },
         "thinkTime": {
@@ -145,6 +162,15 @@
           "op": { "type": "string", "enum": ["<", "<=", ">", ">=", "!="] },
           "value": { "type": "number" }
         }
+      }
+    },
+    "slo": {
+      "type": "object",
+      "description": "手工填写的目标值，平台不接外部 SLO 平台也不自动推断（§13）",
+      "additionalProperties": false,
+      "properties": {
+        "p95": { "type": "number", "minimum": 0, "description": "毫秒" },
+        "errorRate": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
     "tags": { "type": "object", "additionalProperties": { "type": "string" } }

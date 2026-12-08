@@ -1,0 +1,194 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/store"
+)
+
+func newTestServer(t *testing.T) http.Handler {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	orch := engine.New(st, "", dir, 2)
+	return New(st, orch, "test", "0.54.0", nil).Handler()
+}
+
+func do(t *testing.T, h http.Handler, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if s, ok := body.(string); ok {
+			buf.WriteString(s)
+		} else if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+const sampleSpec = `{
+  "version": 1,
+  "name": "接口冒烟",
+  "target": { "baseUrl": "http://127.0.0.1:9" },
+  "load": { "model": "constant-vus", "vus": 1, "duration": "1s" },
+  "flow": [{ "id": "ping", "method": "GET", "path": "/ping" }],
+  "slo": { "p95": 500, "errorRate": 0.01 }
+}`
+
+func TestHealthz(t *testing.T) {
+	h := newTestServer(t)
+	rec := do(t, h, http.MethodGet, "/healthz", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out["status"] != "ok" {
+		t.Fatalf("unexpected body: %v", out)
+	}
+}
+
+func TestScenarioLifecycle(t *testing.T) {
+	h := newTestServer(t)
+
+	// 创建
+	rec := do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "冒烟场景",
+		"spec": json.RawMessage(sampleSpec),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created store.Scenario
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatal("created scenario has no id")
+	}
+
+	// 列表
+	rec = do(t, h, http.MethodGet, "/api/v1/scenarios", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list status = %d", rec.Code)
+	}
+	var list []store.Scenario
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("list len = %d, want 1", len(list))
+	}
+
+	// 编译
+	rec = do(t, h, http.MethodPost, "/api/v1/scenarios/"+created.ID+"/compile", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("compile status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var compiled struct {
+		Script string `json:"script"`
+		Hash   string `json:"hash"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &compiled); err != nil {
+		t.Fatalf("decode compile: %v", err)
+	}
+	if compiled.Script == "" || compiled.Hash == "" {
+		t.Fatalf("empty compile result: %+v", compiled)
+	}
+
+	// 删除
+	rec = do(t, h, http.MethodDelete, "/api/v1/scenarios/"+created.ID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete status = %d", rec.Code)
+	}
+}
+
+func TestValidateSpec(t *testing.T) {
+	h := newTestServer(t)
+
+	rec := do(t, h, http.MethodPost, "/api/v1/validate", json.RawMessage(sampleSpec))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Valid bool   `json:"valid"`
+		Error string `json:"error"`
+		VUs   int    `json:"totalVus"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.Valid {
+		t.Fatalf("spec should be valid: %s", out.Error)
+	}
+	if out.VUs != 1 {
+		t.Fatalf("totalVus = %d, want 1", out.VUs)
+	}
+}
+
+func TestValidateRejectsBadSpec(t *testing.T) {
+	h := newTestServer(t)
+
+	bad := `{"name":"","target":{"baseUrl":"x"},"load":{"model":"constant-vus","vus":1,"duration":"1s"},"flow":[{"id":"a","method":"GET","path":"/a"}]}`
+	rec := do(t, h, http.MethodPost, "/api/v1/validate", json.RawMessage(bad))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var out struct {
+		Valid bool   `json:"valid"`
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.Valid {
+		t.Fatal("spec without name should be rejected")
+	}
+	if out.Error == "" {
+		t.Fatal("expected error message")
+	}
+}
+
+func TestStartRunWithoutScenario(t *testing.T) {
+	h := newTestServer(t)
+	rec := do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{"scenarioId": "missing"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEstimate(t *testing.T) {
+	h := newTestServer(t)
+	rec := do(t, h, http.MethodPost, "/api/v1/estimate", map[string]any{
+		"spec":         json.RawMessage(sampleSpec),
+		"avgRespBytes": 10240,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out["requiredAgents"] == nil {
+		t.Fatalf("missing requiredAgents: %v", out)
+	}
+}

@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "name": "订单主链路：登录 → 查列表 → 下单",
+  "description": "演示变量提取、链路依赖与 SLO 判定的最小可用场景。",
+  "mode": "load",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "constant-arrival-rate",
+    "rate": 50,
+    "timeUnit": "1s",
+    "duration": "2m",
+    "preAllocatedVUs": 20,
+    "maxVUs": 200
+  },
+  "flow": [
+    {
+      "id": "login",
+      "method": "POST",
+      "path": "/api/v1/login",
+      "headers": { "Content-Type": "application/json" },
+      "body": { "username": "perf_user", "password": "perf_pass" },
+      "extract": [
+        { "var": "token", "from": "json", "expr": "$.data.token" }
+      ],
+      "checks": [
+        { "name": "登录返回 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "list-orders",
+      "method": "GET",
+      "path": "/api/v1/orders?page=1&size=20",
+      "headers": { "Authorization": "Bearer ${token}" },
+      "checks": [
+        { "name": "列表返回 200", "expr": "r.status === 200" },
+        { "name": "列表非空", "expr": "r.json('data') !== undefined" }
+      ]
+    },
+    {
+      "id": "create-order",
+      "method": "POST",
+      "path": "/api/v1/orders",
+      "headers": {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${token}"
+      },
+      "body": { "sku": "sku-001", "qty": 1 },
+      "checks": [
+        { "name": "下单返回 2xx", "expr": "r.status >= 200 && r.status < 300" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 800,
+    "errorRate": 0.01
+  }
+}

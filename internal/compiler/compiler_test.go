@@ -108,11 +108,21 @@ func TestCompileIsDeterministic(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsHardcodedHost(t *testing.T) {
+func TestValidateRejectsMalformedHost(t *testing.T) {
 	s := baseSpec()
-	s.Target.BaseURL = "https://api.example.com"
+	// 既不是 ${env.NAME} 引用，也不是合法 URL，多半是拼写错误。
+	s.Target.BaseURL = "api.example.com"
 	if _, err := Compile(s); err == nil {
-		t.Fatal("expected error for hardcoded baseUrl")
+		t.Fatal("expected error for malformed baseUrl")
+	}
+}
+
+func TestValidateAcceptsLiteralURL(t *testing.T) {
+	s := baseSpec()
+	// 字面量只作为场景说明，脚本里仍然用 __ENV.BASE_URL。
+	s.Target.BaseURL = "https://api.example.com"
+	if _, err := Compile(s); err != nil {
+		t.Fatalf("literal url should be accepted: %v", err)
 	}
 }
 

@@ -58,13 +58,30 @@ func CompileSpec(spec *model.Spec) (*Result, error) {
 	}, nil
 }
 
+// validateBaseURL 允许两种写法：${env.NAME} 或 http(s) 字面量。
+//
+// 脚本里始终用 __ENV.BASE_URL，baseUrl 只是场景上的说明；
+// 这里挡掉既不是环境变量引用、也不是合法 URL 的写法（多半是拼错了）。
+func validateBaseURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("compiler: target.baseUrl is required")
+	}
+	if strings.HasPrefix(raw, "${env.") && strings.HasSuffix(raw, "}") {
+		return nil
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return nil
+	}
+	return fmt.Errorf("compiler: target.baseUrl must be ${env.NAME} or an http(s) URL, got %q", raw)
+}
+
 // Validate 在编译前做结构校验，把错误挡在生成阶段，而不是等 k6 跑起来才炸。
 func Validate(spec *model.Spec) error {
 	if spec.Name == "" {
 		return fmt.Errorf("compiler: name is required")
 	}
-	if !strings.HasPrefix(spec.Target.BaseURL, "${env.") || !strings.HasSuffix(spec.Target.BaseURL, "}") {
-		return fmt.Errorf("compiler: target.baseUrl must be ${env.NAME}, got %q", spec.Target.BaseURL)
+	if err := validateBaseURL(spec.Target.BaseURL); err != nil {
+		return err
 	}
 	if len(spec.Flow) == 0 {
 		return fmt.Errorf("compiler: flow must contain at least one step")

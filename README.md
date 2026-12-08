@@ -1,12 +1,11 @@
 # k6p
 
 **Distributed load testing platform built on k6.** Control plane + agent pool, TestSpec compiler,
-barrier-synced multi-instance runs, per-task network isolation, and a Prometheus-based view into
-the system under test.
+barrier-synced multi-instance runs, and an AI layer that writes TestSpec instead of scripts.
 
 k6 只负责施压，k6p 补的是仪表盘、变速箱和副驾：场景可视化编排、多机分片齐发、压测机与执行过程可观测、结果能落到具体瓶颈。
 
-> 当前状态：**设计定稿 + 工程骨架**。核心链路尚未实现，进度见 [Roadmap](#roadmap)。
+> 当前状态：**P0 可用**。单机多分片、跨机分发、实时看板、结论报告、CLI 门禁、AI 生成与解读均已实现，见 [已实现能力](#已实现能力)。
 
 ## 为什么不是 k6-operator
 
@@ -30,58 +29,130 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 
 两个已知代价：Prometheus 依赖业务埋点，没埋点则服务端看板为空；压测目标在测试环境，规格与生产不同，拐点只能做参考。
 
+## 已实现能力
+
+| 模块 | 状态 | 说明 |
+|---|---|---|
+| TestSpec 领域模型 | ✅ | 六种 executor、变量提取、签名、数据集、hook、threshold |
+| 确定性编译器 | ✅ | TestSpec → k6 脚本，同一输入字节级稳定，分片参数由环境变量注入 |
+| 存储 | ✅ | SQLite（WAL），场景 / 执行 / 分片 / Agent / 洞察 / 审计 |
+| 分片计划 | ✅ | 六种 executor 的切分规则 + 容量反算（带宽 / 端口 / CPU 取最紧） |
+| 执行编排 | ✅ | 多分片并行、`--paused` 启动、T0 统一 unpause、盯盘、graceful stop |
+| 跨分片聚合 | ✅ | 计数合并、CDF 加权分位、全局 threshold 复算、缺失分片降级 |
+| 报告 | ✅ | 结论先行，含阈值明细与接口维度 |
+| HTTP API + 控制台 | ✅ | 场景 CRUD、发起、SSE 实时曲线、报告、Agent 列表、审计 |
+| 分布式 Agent | ✅ | 心跳注册、任务下发、远程分片与本地同构（`ShardHandle`） |
+| CLI + CI 门禁 | ✅ | `k6p validate / compile / run`，按阈值决定退出码 |
+| AI | ✅ | TestSpec 生成（编译校验 + 一次重试）、报告解读（不参与判定） |
+| 出站管控 / 双人审批 | ⏳ | 设计见文档 §12，代码未实现 |
+
 ## 目录
 
 ```
-cmd/k6p-server        控制面入口
-cmd/k6p-agent         压测机 Agent 入口
+cmd/k6p-server        控制面：HTTP API + 内嵌控制台 + 本机执行
+cmd/k6p-agent         压测机 Agent：心跳、收任务、拉起 k6、透传指标
+cmd/k6p               CI 命令行：validate / compile / run
+internal/model        同 pkg/model，领域模型单一来源
 internal/compiler     TestSpec -> k6 脚本（确定性模板，非 LLM）
-internal/orchestrator 分片、T0 barrier、状态机          (P0)
-internal/provisioner  静态池 / 云弹性 / K8s             (P1)
-internal/aggregate    指标合并、全局 threshold、报告    (P0)
-internal/observability MetricsProvider（Prometheus）    (P2)
-internal/security     出站管控、DNS 锁定、密钥、审计    (P1)
-internal/gate         CI 门禁判定                       (P1)
+internal/engine       分片计划、k6 进程、编排、远程 Agent、事件总线
+internal/metrics      跨分片合并、分位插值、threshold 复算
+internal/report       结论先行报告
+internal/store        SQLite 存储
+internal/api          HTTP 接口
+internal/ai           TestSpec 生成与报告解读
 pkg/model             领域模型
-pkg/api               OpenAPI 定义
-web                   控制台
+web                   控制台（embed 进二进制，零 CDN 依赖）
+docs                  设计方案与 schema
+```
+
+## 快速开始
+
+前置：Go 1.23+、k6 0.50+（`k6 version` 能跑即可，或用 `K6_BIN` 指定）。
+
+```bash
+go build -o bin/ ./cmd/...
+
+# 控制面（本机即可跑通，无需数据库或容器）
+./bin/k6p-server -addr :8080 -db k6p.db -work runs
+
+# 浏览器打开 http://localhost:8080
+```
+
+本机多分片：
+
+```bash
+curl -X POST localhost:8080/api/v1/runs -d '{
+  "scenarioId": "<上一步创建的场景 ID>",
+  "shards": 4,
+  "baseUrl": "https://staging.example.com"
+}'
+```
+
+跨机分发（每台压测机装好 k6 后起 Agent）：
+
+```bash
+./bin/k6p-agent -server http://k6p.internal:8080 -labels region=sz -net-mbps 10000 -max-vu 3000
+
+# 控制面启动时带上 Agent 地址，分片按轮转下发
+./bin/k6p-server -agents http://10.0.0.11:9090,http://10.0.0.12:9090
+```
+
+CI 里跑一次并卡阈值：
+
+```bash
+./bin/k6p run -f docs/examples/order-flow.json -shards 4 --base-url https://staging.example.com
+# 退出码：0 达标 / 1 未达标 / 2 执行异常
+```
+
+接入 AI（OpenAI 兼容接口，任何兼容网关都行）：
+
+```bash
+export K6P_AI_KEY=sk-...
+export K6P_AI_BASE_URL=https://api.openai.com/v1   # 可选
+export K6P_AI_MODEL=gpt-4o-mini                    # 可选
+```
+
+未配置时控制台的 AI 按钮会返回 501，不影响其它功能。
+
+## 主要接口
+
+```
+GET    /healthz
+GET    /api/v1/stats
+GET    /api/v1/scenarios            POST   /api/v1/scenarios
+GET    /api/v1/scenarios/{id}       PUT    /api/v1/scenarios/{id}
+DELETE /api/v1/scenarios/{id}
+POST   /api/v1/scenarios/{id}/compile
+POST   /api/v1/validate             校验未保存的 TestSpec
+POST   /api/v1/compile              只编译不落库
+POST   /api/v1/runs                 发起执行
+GET    /api/v1/runs                 执行列表
+GET    /api/v1/runs/{id}            执行详情（含分片）
+POST   /api/v1/runs/{id}/stop
+GET    /api/v1/runs/{id}/report     结论报告
+GET    /api/v1/runs/{id}/stream     SSE 实时流
+GET    /api/v1/agents               压测机列表
+POST   /api/v1/estimate             容量反算
+GET    /api/v1/audit                审计
+GET    /api/v1/ai/status
+POST   /api/v1/ai/spec              自然语言生成 TestSpec
+POST   /api/v1/runs/{id}/analyze    AI 解读
+POST   /agent/v1/heartbeat          Agent 心跳
 ```
 
 ## 文档
 
 - [设计方案（完整，19 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
-
-## 快速开始
-
-当前只有骨架，`docker compose` 依赖尚未全部联通：
-
-```bash
-go build ./...
-go run ./cmd/k6p-server -addr :8080
-curl localhost:8080/healthz
-```
-
-本地依赖（Postgres / VictoriaMetrics / MinIO / Redis）：
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-压测机 Agent（需先装好 k6）：
-
-```bash
-k6p-agent -server http://k6p.internal:8080 -labels region=sz,net=10g -max-vu 3000
-```
+- [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P0** 单机多实例、TestSpec 编译（含 signer / setup / teardown）、执行状态机、错误样本留存、基础报告
-- **P1** Agent 池与静态 Provisioner、跨机分片与 T0 对齐、实时看板、出站管控、指标 WAL、CI 门禁
+- **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
-- **P2** 被测系统观测接入、端到端归因、变点检测与拐点标注
-- **P3** AI 脚本生成（Spec 模式 + 校验 + mock 干跑）
-- **P4** AI 分析报告（强制证据断言）、soak 判据、自动熔断
+- **P2** 被测系统观测接入（Prometheus）、端到端归因、变点检测与拐点标注
+- **P3** Spec 模式的 mock 干跑、场景模板库
+- **P4** soak 判据、自动熔断、基线对比
 
 ## 贡献
 

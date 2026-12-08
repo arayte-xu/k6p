@@ -26,10 +26,13 @@
       "properties": {
         "baseUrl": {
           "type": "string",
-          "pattern": "^\\$\\{env\\.[A-Z0-9_]+\\}$",
-          "description": "必须引用环境变量，禁止硬编码域名"
+          "description": "文档性字段。运行时由 target.override 或环境变量 K6P_<NAME> 覆盖，脚本里只用 __ENV.BASE_URL，禁止硬编码域名"
         },
-        "env": { "type": "string" }
+        "env": { "type": "string" },
+        "override": {
+          "type": "string",
+          "description": "发起执行时的临时覆盖地址，不参与编译，不写入脚本"
+        }
       }
     },
     "load": {

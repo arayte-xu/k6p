@@ -19,6 +19,11 @@
       "type": "string",
       "description": "指定 k6 版本，Agent 找不到时拒绝执行而不是自动降级（§5.7）"
     },
+    "allowProdTest": {
+      "type": "boolean",
+      "default": false,
+      "description": "是否允许对生产目标施压。默认 false；即便设为 true，目标命中平台 K6P_PROD_HOSTS 时仍需 API 侧的审批人（approvedBy）与工单（ticket）"
+    },
     "target": {
       "type": "object",
       "required": ["baseUrl"],

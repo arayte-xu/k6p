@@ -5,7 +5,7 @@ barrier-synced multi-instance runs, and an AI layer that writes TestSpec instead
 
 k6 只负责施压，k6p 补的是仪表盘、变速箱和副驾：场景可视化编排、多机分片齐发、压测机与执行过程可观测、结果能落到具体瓶颈。
 
-> 当前状态：**P0 可用**。单机多分片、跨机分发、实时看板、结论报告、CLI 门禁、AI 生成与解读均已实现，见 [已实现能力](#已实现能力)。
+> 当前状态：**P0 可用**。单机多分片、跨机分发、实时看板、结论报告、基线对比、CLI 门禁、AI 生成与解读均已实现，并在真实 k6 v0.54.0 上跑通双分片端到端（2875 请求 / 478 RPS / p95 19.6ms / 0 错误率 / 2 分片全部有数据）。
 
 ## 为什么不是 k6-operator
 
@@ -39,12 +39,16 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 分片计划 | ✅ | 六种 executor 的切分规则 + 容量反算（带宽 / 端口 / CPU 取最紧） |
 | 执行编排 | ✅ | 多分片并行、`--paused` 启动、T0 统一 unpause、盯盘、graceful stop |
 | 跨分片聚合 | ✅ | 计数合并、CDF 加权分位、全局 threshold 复算、缺失分片降级 |
-| 报告 | ✅ | 结论先行，含阈值明细与接口维度 |
-| HTTP API + 控制台 | ✅ | 场景 CRUD、发起、SSE 实时曲线、报告、Agent 列表、审计 |
+| 报告 | ✅ | 结论先行，含阈值明细与接口维度；可导出 Markdown 贴进 PR |
+| 基线对比 | ✅ | 与同场景上一次执行对齐，p95/p99 涨 20%、吞吐跌 10%、错误率涨 1pp 判为回退 |
+| HTTP API + 控制台 | ✅ | 场景 CRUD、发起、SSE 实时曲线、报告、基线对比、Agent 列表、审计 |
 | 分布式 Agent | ✅ | 心跳注册、任务下发、远程分片与本地同构（`ShardHandle`） |
 | CLI + CI 门禁 | ✅ | `k6p validate / compile / run`，按阈值决定退出码 |
 | AI | ✅ | TestSpec 生成（编译校验 + 一次重试）、报告解读（不参与判定） |
-| 出站管控 / 双人审批 | ⏳ | 设计见文档 §12，代码未实现 |
+| 访问控制 | ✅ | `K6P_API_TOKEN` / `K6P_AGENT_TOKEN`，未配置即关闭 |
+| 生产目标准入 | ✅ | 命中 `K6P_PROD_HOSTS` 时需 `allowProdTest` + 审批人 + 工单，CLI 同样受限 |
+| Webhook 通知 | ✅ | 执行结束推飞书 / 钉钉 / 企业微信 / 自定义 JSON |
+| 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §12，代码未实现 |
 
 ## 目录
 
@@ -56,10 +60,12 @@ internal/model        同 pkg/model，领域模型单一来源
 internal/compiler     TestSpec -> k6 脚本（确定性模板，非 LLM）
 internal/engine       分片计划、k6 进程、编排、远程 Agent、事件总线
 internal/metrics      跨分片合并、分位插值、threshold 复算
-internal/report       结论先行报告
+internal/report       结论先行报告、基线对比、Markdown 导出
 internal/store        SQLite 存储
 internal/api          HTTP 接口
 internal/ai           TestSpec 生成与报告解读
+internal/policy       生产目标准入（域名清单 + allowProdTest + 审批）
+internal/notify       执行结束 webhook 通知
 pkg/model             领域模型
 web                   控制台（embed 进二进制，零 CDN 依赖）
 hack/mockk6           假 k6：没有真实 k6 时验证编排链路
@@ -115,15 +121,51 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 
 未配置时控制台的 AI 按钮会返回 501，不影响其它功能。
 
+## 安全相关的环境变量
+
+全部留空即关闭，本地开发零配置；生产部署建议至少开前两个。
+
+| 变量 | 作用 |
+|---|---|
+| `K6P_API_TOKEN` | 控制面 `/api/*` 的 Bearer Token，控制台首次 401 后会提示输入 |
+| `K6P_AGENT_TOKEN` | Agent 注册与任务调用的共享令牌，与控制面令牌分开 |
+| `K6P_PROD_HOSTS` | 生产域名清单，逗号分隔，支持 `*.corp.example.com` 通配 |
+| `K6P_WEBHOOK_URL` / `K6P_WEBHOOK_FORMAT` | 执行结束通知，格式 `feishu` / `dingtalk` / `wecom` / 留空为 `{"text":...}` |
+| `K6P_PUBLIC_URL` | 通知里的详情链接前缀，例如 `https://k6p.internal` |
+
+生产准入的判定顺序是**目标 → 清单 → 声明 → 审批**：目标 host 命中清单但 spec 里没有
+`"allowProdTest": true`，直接 403；声明了但 `approvedBy` 与 `ticket` 缺一个，仍然 403；
+两次拒绝都会写进审计。CLI 用的是同一份规则（`-approved-by` / `-ticket`），绕不过去。
+
+```bash
+K6P_PROD_HOSTS=api.prod.example.com K6P_API_TOKEN=$(openssl rand -hex 16) \
+  ./bin/k6p-server -addr :8080
+```
+
+## 怎么看两次执行的差异
+
+同一场景连续跑两次，控制台报告页会自动挂上「与基线对比」；也可以直接取：
+
+```bash
+curl -s localhost:8080/api/v1/runs/<id>/compare | jq
+curl -s localhost:8080/api/v1/runs/<id>/export      # Markdown，可直接贴 PR
+```
+
+回归判定不靠感觉：p95/p99 上涨 ≥20%、吞吐下跌 ≥10%、错误率上涨 ≥1 个百分点，任一条命中就列入
+`regressions`。阈值是常量，改代码才能改判据，避免每次讨论「这次算不算回退」。
+
 ## 没有 k6 时怎么验证链路
 
-`hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--summary-export/--paused`
+`hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
 和控制端口上的 `/v1/status`、`/v1/metrics`。它不发真实请求，用来验证编译、分片、T0、聚合、判定这条链路：
 
 ```bash
 go build -o bin/mockk6 ./hack/mockk6
 K6_BIN=$PWD/bin/mockk6 MOCKK6_DURATION=4s ./bin/k6p run -f docs/examples/local-smoke.json -shards 2
 ```
+
+真实 k6 的摘要由脚本里的 `handleSummary` 写到 `__ENV.SUMMARY_OUT`，不再依赖已被移除的
+`--summary-export`；`unpause` 走 k6 的 JSON:API 结构，否则 k6 会返回 200 但状态不变。
 
 ## 主要接口
 
@@ -141,9 +183,12 @@ GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
 POST   /api/v1/runs/{id}/stop
 GET    /api/v1/runs/{id}/report     结论报告
-GET    /api/v1/runs/{id}/stream     SSE 实时流
+GET    /api/v1/runs/{id}/compare    与上一次执行的对比
+GET    /api/v1/runs/{id}/export     导出 Markdown（?format=json 回原始报告）
+GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
 GET    /api/v1/agents               压测机列表
 POST   /api/v1/estimate             容量反算
+GET    /api/v1/policy               当前准入策略（生产清单、鉴权开关）
 GET    /api/v1/audit                审计
 GET    /api/v1/ai/status
 POST   /api/v1/ai/spec              自然语言生成 TestSpec
@@ -159,11 +204,11 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批
+- **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - **P2** 被测系统观测接入（Prometheus）、端到端归因、变点检测与拐点标注
 - **P3** Spec 模式的 mock 干跑、场景模板库
-- **P4** soak 判据、自动熔断、基线对比
+- **P4** soak 判据、自动熔断
 
 ## 贡献
 

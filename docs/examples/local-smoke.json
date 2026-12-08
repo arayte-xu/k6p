@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "本地冒烟：静态目录",
+  "description": "CI 用，对 python -m http.server 施压，验证编译→执行→聚合→判定整条链路。",
+  "mode": "load",
+  "target": {
+    "baseUrl": "http://127.0.0.1:18080",
+    "env": "local"
+  },
+  "load": {
+    "model": "constant-vus",
+    "vus": 2,
+    "duration": "5s"
+  },
+  "flow": [
+    {
+      "id": "root",
+      "method": "GET",
+      "path": "/",
+      "checks": [
+        { "name": "返回 200", "expr": "r.status === 200" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 3000,
+    "errorRate": 0.1
+  }
+}

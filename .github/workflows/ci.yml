@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+
+      - name: vet
+        run: go vet ./...
+
+      - name: test
+        run: go test ./... -count=1
+
+      - name: build
+        run: go build -trimpath -o bin/ ./cmd/...
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+
+      - uses: grafana/setup-k6-action@v1
+
+      - name: build
+        run: go build -o bin/ ./cmd/...
+
+      - name: 编译结果应能通过 node 语法检查
+        run: |
+          ./bin/k6p compile -f docs/examples/local-smoke.json -o /tmp/smoke.js
+          node --check /tmp/smoke.js
+
+      - name: 起一个静态站点当被测系统
+        run: |
+          mkdir -p /tmp/site && echo ok > /tmp/site/index.html
+          (cd /tmp/site && python3 -m http.server 18080 &) 
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18080/ >/dev/null && break; sleep 0.5; done
+
+      - name: 跑一次压测，结论应为达标
+        run: |
+          ./bin/k6p run -f docs/examples/local-smoke.json -shards 2 --timeout 5m
+          echo "exit=$?"
+
+      - name: 控制面与 Agent 起来后能互相看见
+        run: |
+          ./bin/k6p-server -addr :8080 -db /tmp/k6p.db -work /tmp/runs > /tmp/server.log 2>&1 &
+          sleep 2
+          ./bin/k6p-agent -addr :9090 -server http://127.0.0.1:8080 -id ci-agent > /tmp/agent.log 2>&1 &
+          sleep 3
+          curl -sf http://127.0.0.1:8080/healthz
+          curl -sf http://127.0.0.1:8080/api/v1/agents | tee /tmp/agents.json
+          grep -q ci-agent /tmp/agents.json

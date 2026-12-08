@@ -62,6 +62,7 @@ internal/api          HTTP 接口
 internal/ai           TestSpec 生成与报告解读
 pkg/model             领域模型
 web                   控制台（embed 进二进制，零 CDN 依赖）
+hack/mockk6           假 k6：没有真实 k6 时验证编排链路
 docs                  设计方案与 schema
 ```
 
@@ -113,6 +114,16 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 ```
 
 未配置时控制台的 AI 按钮会返回 501，不影响其它功能。
+
+## 没有 k6 时怎么验证链路
+
+`hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--summary-export/--paused`
+和控制端口上的 `/v1/status`、`/v1/metrics`。它不发真实请求，用来验证编译、分片、T0、聚合、判定这条链路：
+
+```bash
+go build -o bin/mockk6 ./hack/mockk6
+K6_BIN=$PWD/bin/mockk6 MOCKK6_DURATION=4s ./bin/k6p run -f docs/examples/local-smoke.json -shards 2
+```
 
 ## 主要接口
 

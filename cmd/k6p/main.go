@@ -152,10 +152,20 @@ func cmdRun(args []string) int {
 	asJSON := fs.Bool("json", false, "输出 JSON 报告")
 	timeout := fs.Duration("timeout", 30*time.Minute, "整体超时")
 	keep := fs.Bool("keep", false, "保留工作目录")
+	k6Bin := fs.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
 	_ = fs.Parse(args)
 
 	if *file == "" {
 		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+
+	if *k6Bin != "" {
+		_ = os.Setenv("K6_BIN", *k6Bin)
+	}
+	k6Path, err := engine.LocateK6()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "找不到 k6:", err)
 		return 2
 	}
 
@@ -192,7 +202,7 @@ func cmdRun(args []string) int {
 	}
 	defer st.Close()
 
-	target := engine.New(st, "", workDir, max(1, *shards))
+	target := engine.New(st, k6Path, workDir, max(1, *shards))
 
 	run := &store.Run{
 		ScenarioID:   "cli",
@@ -265,6 +275,14 @@ func printReport(rep *report.Report) {
 	agg := rep.Aggregate
 	fmt.Println()
 	fmt.Println("结论:", conclusionLabel(rep.Conclusion), "-", rep.Headline)
+	fmt.Printf("状态: %s\n", rep.Status)
+	if rep.Status != string(store.RunCompleted) {
+		for _, sh := range rep.Shards {
+			if sh.Error != "" {
+				fmt.Printf("分片 %d 失败: %s\n", sh.Seq, sh.Error)
+			}
+		}
+	}
 	fmt.Println()
 	if agg != nil {
 		fmt.Printf("请求 %d · 平均 RPS %.1f · p95 %.0fms · 错误率 %.2f%%\n",

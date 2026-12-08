@@ -16,6 +16,8 @@ import (
 
 	"github.com/arayte-xu/k6p/internal/api"
 	"github.com/arayte-xu/k6p/internal/engine"
+	"github.com/arayte-xu/k6p/internal/notify"
+	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 )
 
@@ -79,6 +81,30 @@ func main() {
 		log.Info("remote agents configured", "count", len(list))
 	}
 
+	// 执行结束后推一条群通知。没配 K6P_WEBHOOK_URL 时完全静默。
+	if nt := notify.FromEnv(); nt.Enabled() {
+		publicURL := strings.TrimRight(os.Getenv("K6P_PUBLIC_URL"), "/")
+		orch.SetFinishHook(func(ctx context.Context, runID string) {
+			run, err := st.GetRun(ctx, runID)
+			if err != nil {
+				log.Warn("notify: load run", "run", runID, "err", err)
+				return
+			}
+			shards, _ := st.ListShards(ctx, runID)
+			rep := report.Build(run, shards, nil)
+			link := ""
+			if publicURL != "" {
+				link = publicURL + "/#/run/" + runID
+			}
+			if err := nt.Send(ctx, notify.FormatRun(rep.Scenario, rep.Conclusion, rep.Headline, link)); err != nil {
+				log.Warn("notify failed", "run", runID, "err", err)
+				return
+			}
+			log.Info("notified", "run", runID, "conclusion", rep.Conclusion)
+		})
+		log.Info("webhook enabled", "format", defaultStr(os.Getenv("K6P_WEBHOOK_FORMAT"), "raw"))
+	}
+
 	srv := api.New(st, orch, version, k6Version, log)
 
 	httpSrv := &http.Server{
@@ -128,4 +154,11 @@ func parseAgents(raw string) []engine.AgentTarget {
 		out = append(out, engine.AgentTarget{ID: id, URL: s})
 	}
 	return out
+}
+
+func defaultStr(v, def string) string {
+	if strings.TrimSpace(v) == "" {
+		return def
+	}
+	return v
 }

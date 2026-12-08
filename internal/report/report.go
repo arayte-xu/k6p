@@ -103,6 +103,7 @@ func Build(run *store.Run, shards []store.Shard, insights []store.Insight) *Repo
 	return rep
 }
 
+// headline 是一句话结论。未达标时精确指出是哪条阈值、实际多少、要求多少。
 func headline(r *Report) string {
 	switch r.Conclusion {
 	case store.ConclusionPass:
@@ -110,7 +111,7 @@ func headline(r *Report) string {
 	case store.ConclusionFail:
 		for _, t := range r.Thresholds {
 			if !t.Passed {
-				return "未达标：" + t.Metric + " " + t.Stat + " 实际 " + fmtNum(t.Actual) + "，要求 " + t.Op + " " + fmtNum(t.Value)
+				return "未达标：" + t.Metric + " " + t.Stat + " 实际 " + fmtMetric(t.Metric, t.Actual) + "，要求 " + t.Op + " " + fmtMetric(t.Metric, t.Value)
 			}
 		}
 		return "未达标"
@@ -122,6 +123,21 @@ func headline(r *Report) string {
 			return "结论存疑：压测机未能打满目标速率"
 		}
 		return "结论存疑：数据不足以判定"
+	}
+}
+
+// fmtMetric 按指标类型给数字配单位。
+//
+// 比率类指标（http_req_failed / errors）是 0~1 的小数，直接加 ms 会写出
+// 「错误率 0.98ms」这种一眼假的话，所以单独按百分比格式化。
+func fmtMetric(metric string, v float64) string {
+	switch metric {
+	case "http_req_failed", "errors":
+		return strconv.FormatFloat(v*100, 'f', 2, 64) + "%"
+	case "http_reqs":
+		return strconv.FormatFloat(v, 'f', 1, 64) + " req"
+	default:
+		return fmtNum(v)
 	}
 }
 

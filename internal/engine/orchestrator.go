@@ -30,6 +30,10 @@ type Orchestrator struct {
 	mu     sync.Mutex
 	active map[string]*activeRun
 	agents []AgentTarget
+
+	// onFinish 在每次执行进入终态后回调，用来做通知一类的副作用。
+	// 放在这里是因为只有编排器知道"这一轮真的结束了"，包括失败与超时。
+	onFinish func(ctx context.Context, runID string)
 }
 
 type activeRun struct {
@@ -63,6 +67,7 @@ func (o *Orchestrator) Bus() *Bus { return o.bus }
 //
 // 分片按轮转分配，同一台机器上最多 ceil(shards/agents) 个 k6 进程；
 // 想更精确地均衡，应在发起前用 EstimateCapacity 反算所需台数。
+// SetAgents 更新远程压测机列表。
 func (o *Orchestrator) SetAgents(list []AgentTarget) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -74,6 +79,28 @@ func (o *Orchestrator) Agents() []AgentTarget {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return append([]AgentTarget(nil), o.agents...)
+}
+
+// SetFinishHook 注册执行结束回调。回调在独立 goroutine 里跑，不允许阻塞收尾。
+func (o *Orchestrator) SetFinishHook(fn func(ctx context.Context, runID string)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.onFinish = fn
+}
+
+func (o *Orchestrator) fireFinish(ctx context.Context, runID string) {
+	o.mu.Lock()
+	fn := o.onFinish
+	o.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	go func() {
+		// 收尾的上下文可能已被取消，独立给一个短超时的上下文。
+		c, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		fn(c, runID)
+	}()
 }
 
 // launch 决定第 i 个分片落在哪里：有 Agent 就轮转下发，否则本机多进程。
@@ -558,6 +585,7 @@ func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []sto
 		"aggregate":  agg,
 		"thresholds": thResults,
 	})
+	o.fireFinish(ctx, run.ID)
 }
 
 func suffix(note string) string {
@@ -587,6 +615,7 @@ func (o *Orchestrator) finishWithError(ctx context.Context, run *store.Run, msg 
 		"conclusion": store.ConclusionDoubtful,
 		"error":      msg,
 	})
+	o.fireFinish(ctx, run.ID)
 }
 
 func (o *Orchestrator) insight(ctx context.Context, runID, typ, severity, title, detail string, offset int) {

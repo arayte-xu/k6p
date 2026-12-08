@@ -144,6 +144,7 @@ func (g *gen) build() error {
 	g.p("// spec: %s", g.spec.Name)
 	g.p("import http from 'k6/http';")
 	g.p("import { check, sleep } from 'k6';")
+	g.p("import { Trend, Counter } from 'k6/metrics';")
 	if g.needCrypto {
 		g.p("import crypto from 'k6/crypto';")
 	}
@@ -152,6 +153,7 @@ func (g *gen) build() error {
 	g.writeData()
 	g.writeOptions()
 	g.writeHelpers()
+	g.writeStepMetrics()
 	if g.spec.Signer != nil {
 		g.writeSigner()
 	}
@@ -267,6 +269,8 @@ func (g *gen) writeOptions() {
 	if th := thresholdsLiteral(g.spec.Thresholds); th != "" {
 		g.p("  thresholds: %s,", th)
 	}
+	// 显式声明 summary 统计量，否则 k6 默认不给 p99。
+	g.p("  summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],")
 	if len(g.spec.Tags) > 0 {
 		g.p("  tags: %s,", mapLiteral(g.spec.Tags))
 	}
@@ -281,6 +285,30 @@ func (g *gen) writeHelpers() {
 	if g.needRand {
 		g.p("function randInt(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }")
 	}
+	g.p("")
+}
+
+// writeStepMetrics 为每个步骤埋自定义 Trend/Counter。
+//
+// k6 的 --summary-export 只导出全局指标，不含 name tag 维度，
+// 所以「接口级分位」必须靠自定义指标，这也是 threshold selector 的数据来源。
+func (g *gen) writeStepMetrics() {
+	g.p("// 每步单独埋点：summary 不导出 tag 维度，自定义 Trend 才能做接口级统计。")
+	g.p("const stepDur = {")
+	for _, s := range g.spec.Flow {
+		g.p("  %s: new Trend(%s),", jsString(s.ID), jsString("step_"+model.MetricSuffix(s.ID)+"_duration"))
+	}
+	g.p("};")
+	g.p("const stepReqs = {")
+	for _, s := range g.spec.Flow {
+		g.p("  %s: new Counter(%s),", jsString(s.ID), jsString("step_"+model.MetricSuffix(s.ID)+"_reqs"))
+	}
+	g.p("};")
+	g.p("const stepErr = {")
+	for _, s := range g.spec.Flow {
+		g.p("  %s: new Counter(%s),", jsString(s.ID), jsString("step_"+model.MetricSuffix(s.ID)+"_failed"))
+	}
+	g.p("};")
 	g.p("")
 }
 
@@ -443,6 +471,10 @@ func (g *gen) writeStep(s model.Step) error {
 		}
 		g.p("  });")
 	}
+
+	g.p("  stepDur[%s].add(%s.timings.duration);", jsString(s.ID), varName)
+	g.p("  stepReqs[%s].add(1);", jsString(s.ID))
+	g.p("  if (%s.status >= 400) { stepErr[%s].add(1); }", varName, jsString(s.ID))
 
 	for _, e := range s.Extract {
 		switch e.From {

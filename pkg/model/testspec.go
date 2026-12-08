@@ -6,6 +6,7 @@ package model
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -189,4 +190,22 @@ func ParseDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("empty duration")
 	}
 	return time.ParseDuration(s)
+}
+
+// MetricSuffix 把 step id 转成合规的 k6 指标名片段（只保留字母数字，其余转下划线）。
+// 编译器与指标聚合两侧都必须用同一套规则，否则对不上号。
+func MetricSuffix(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "step"
+	}
+	return b.String()
 }

@@ -1,0 +1,120 @@
+// Package model 定义 k6p 的领域模型。
+//
+// Spec 是平台的数据中轴：UI 表单、AI 生成、编译器、执行编排、报告都围绕它转。
+// 设计约束见 docs/k6-platform-design.md §4。
+package model
+
+// Spec 是一份完整的压测场景定义。
+type Spec struct {
+	Version     int               `json:"version"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Target      Target            `json:"target"`
+	Load        Load              `json:"load"`
+	Flow        []Step            `json:"flow"`
+	Data        *DataSet          `json:"data,omitempty"`
+	Signer      *Signer           `json:"signer,omitempty"`
+	Setup       *Hook             `json:"setup,omitempty"`
+	Teardown    *Hook             `json:"teardown,omitempty"`
+	Thresholds  []Threshold       `json:"thresholds,omitempty"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
+// Target 是被测服务入口。baseUrl 必须通过环境变量注入，禁止硬编码域名。
+type Target struct {
+	BaseURL string `json:"baseUrl"`
+	Env     string `json:"env,omitempty"`
+}
+
+// Load 直接对齐 k6 的 executor，编译期一对一映射，不做语义转换。
+type Load struct {
+	Model           string     `json:"model"`
+	Stages          []Stage    `json:"stages,omitempty"`
+	PreAllocatedVUs int        `json:"preAllocatedVUs,omitempty"`
+	MaxVUs          int        `json:"maxVUs,omitempty"`
+	ThinkTime       *ThinkTime `json:"thinkTime,omitempty"`
+}
+
+// Stage 是 ramping 系列 executor 的一个阶段。
+type Stage struct {
+	Duration string `json:"duration"`
+	Target   int    `json:"target"`
+}
+
+// ThinkTime 是步骤之间的停留时间。
+type ThinkTime struct {
+	Type string  `json:"type"`
+	Min  float64 `json:"min"`
+	Max  float64 `json:"max"`
+}
+
+// Step 是链路中的一个请求步骤。
+type Step struct {
+	ID      string            `json:"id"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    map[string]any    `json:"body,omitempty"`
+	Extract []Extract         `json:"extract,omitempty"`
+	Checks  []Check           `json:"checks,omitempty"`
+	Tags    map[string]string `json:"tags,omitempty"`
+}
+
+// Extract 从上一步响应里提取变量，供后续步骤引用。
+type Extract struct {
+	Var  string `json:"var"`
+	From string `json:"from"`
+	Expr string `json:"expr"`
+}
+
+// Check 是业务层断言。只校验 HTTP 200 是压测假通过的头号原因。
+type Check struct {
+	Name string `json:"name"`
+	Expr string `json:"expr"`
+}
+
+// DataSet 是参数化数据源。
+type DataSet struct {
+	Source   string `json:"source"`
+	File     string `json:"file"`
+	Strategy string `json:"strategy"`
+}
+
+// Signer 是声明式签名配置，密钥只引用 secretRef，不落明文。
+type Signer struct {
+	Algo      string            `json:"algo"`
+	SecretRef string            `json:"secretRef"`
+	Template  string            `json:"template"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+// Hook 是 setup / teardown 阶段（造数与清理）。
+type Hook struct {
+	Concurrency int    `json:"concurrency,omitempty"`
+	Steps       []Step `json:"steps"`
+}
+
+// Threshold 编译成 k6 的 threshold 语法，selector 对应 tag 过滤。
+type Threshold struct {
+	Metric   string  `json:"metric"`
+	Selector string  `json:"selector,omitempty"`
+	Stat     string  `json:"stat"`
+	Op       string  `json:"op"`
+	Value    float64 `json:"value"`
+}
+
+// RunMode 对应设计文档 §5.8 的四类测试，判据与配额各不相同。
+type RunMode string
+
+const (
+	ModeLoad   RunMode = "load"
+	ModeStress RunMode = "stress"
+	ModeSoak   RunMode = "soak"
+	ModeSpike  RunMode = "spike"
+)
+
+// SLO 由场景手工填写，不接外部 SLO 平台，也不从历史数据推断。
+type SLO struct {
+	P95       float64 `json:"p95"`
+	ErrorRate float64 `json:"errorRate"`
+}

@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/arayte-xu/k6p/docs/specs/test-spec-schema.json",
+  "title": "k6p TestSpec",
+  "type": "object",
+  "required": ["version", "name", "target", "load", "flow"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "integer", "minimum": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "target": {
+      "type": "object",
+      "required": ["baseUrl"],
+      "additionalProperties": false,
+      "properties": {
+        "baseUrl": {
+          "type": "string",
+          "pattern": "^\\$\\{env\\.[A-Z0-9_]+\\}$",
+          "description": "必须引用环境变量，禁止硬编码域名"
+        },
+        "env": { "type": "string" }
+      }
+    },
+    "load": {
+      "type": "object",
+      "required": ["model"],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "enum": [
+            "constant-vus",
+            "ramping-vus",
+            "constant-arrival-rate",
+            "ramping-arrival-rate",
+            "per-vu-iterations",
+            "shared-iterations"
+          ]
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["duration", "target"],
+            "additionalProperties": false,
+            "properties": {
+              "duration": { "type": "string" },
+              "target": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "preAllocatedVUs": { "type": "integer", "minimum": 0 },
+        "maxVUs": { "type": "integer", "minimum": 0 },
+        "thinkTime": {
+          "type": "object",
+          "required": ["type", "min", "max"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string", "enum": ["fixed", "random"] },
+            "min": { "type": "number", "minimum": 0 },
+            "max": { "type": "number", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "flow": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "method", "path"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"] },
+          "path": { "type": "string" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "body": { "type": "object" },
+          "extract": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["var", "from", "expr"],
+              "additionalProperties": false,
+              "properties": {
+                "var": { "type": "string" },
+                "from": { "type": "string", "enum": ["json", "header", "regex"] },
+                "expr": { "type": "string" }
+              }
+            }
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "expr"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "expr": { "type": "string" }
+              }
+            }
+          },
+          "tags": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "required": ["source", "file"],
+      "additionalProperties": false,
+      "properties": {
+        "source": { "type": "string", "enum": ["csv", "json"] },
+        "file": { "type": "string" },
+        "strategy": { "type": "string", "enum": ["per-vu-row", "random", "sequential"] }
+      }
+    },
+    "signer": {
+      "type": "object",
+      "required": ["algo", "secretRef", "template"],
+      "additionalProperties": false,
+      "properties": {
+        "algo": {
+          "type": "string",
+          "enum": ["hmac-sha256", "rsa-sha256", "md5-concat"]
+        },
+        "secretRef": { "type": "string", "description": "引用密钥库，禁止明文密钥" },
+        "template": { "type": "string" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "setup": { "$ref": "#/$defs/hook" },
+    "teardown": { "$ref": "#/$defs/hook" },
+    "thresholds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["metric", "stat", "op", "value"],
+        "additionalProperties": false,
+        "properties": {
+          "metric": { "type": "string" },
+          "selector": { "type": "string" },
+          "stat": { "type": "string", "enum": ["p50", "p90", "p95", "p99", "rate", "avg", "max"] },
+          "op": { "type": "string", "enum": ["<", "<=", ">", ">=", "!="] },
+          "value": { "type": "number" }
+        }
+      }
+    },
+    "tags": { "type": "object", "additionalProperties": { "type": "string" } }
+  },
+  "$defs": {
+    "hook": {
+      "type": "object",
+      "required": ["steps"],
+      "additionalProperties": false,
+      "properties": {
+        "concurrency": { "type": "integer", "minimum": 1, "default": 1 },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "method", "path"],
+            "properties": {
+              "id": { "type": "string" },
+              "method": { "type": "string" },
+              "path": { "type": "string" },
+              "body": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

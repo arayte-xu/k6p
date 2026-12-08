@@ -1,0 +1,82 @@
+# 本地开发依赖：控制面 + 存储
+# 注意：压测机 Agent 需要单独部署在压测机（或另一个 compose）上，不在本文件内。
+name: k6p
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      PG_DSN: postgres://k6p:k6p@pg:5432/k6p?sslmode=disable
+      VM_URL: http://vm:8428
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      ALLOW_PROD_TEST: "false"
+    depends_on:
+      - pg
+      - vm
+      - redis
+      - minio
+
+  pg:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: k6p
+      POSTGRES_PASSWORD: k6p
+      POSTGRES_DB: k6p
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U k6p"]
+      interval: 5s
+      retries: 10
+
+  vm:
+    image: victoriametrics/victoria-metrics:v1.102.0
+    command:
+      - "-retentionPeriod=3"
+      - "-selfScrapeInterval=10s"
+    ports:
+      - "8428:8428"
+    volumes:
+      - vmdata:/victoria-metrics-data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: k6p
+      MINIO_ROOT_PASSWORD: k6p12345
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+  # 可选：给习惯 Grafana 的同学留个后门
+  # docker compose -f deploy/docker-compose.yml --profile obs up -d
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: ["obs"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - vm
+
+volumes:
+  pgdata:
+  vmdata:
+  miniodata:

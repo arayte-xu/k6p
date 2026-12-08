@@ -1,0 +1,959 @@
+# k6 压测平台设计方案（k6p）
+
+> 版本 v1.0 · 2026-12-08
+> 目标：把 k6 从「命令行工具」变成「团队级压测服务」——可视化编排场景、池化多实例施压、压测机与执行过程实时可观测，并用 AI 打通「写脚本 → 发起 → 盯盘 → 出结论」全链路。
+
+---
+
+## 1. 先给结论
+
+三个设计取舍决定了这个平台的形态，先说清楚：
+
+**① 控制面 / 数据面分离，自建 Agent 而不是只用 k6-operator。**
+k6 原生不具备分布式能力，社区方案是 k6-operator（K8s 里每个分片一个 Pod）。但你的核心诉求之一是「监控压力机」，operator 把压测机变成了黑盒 Pod，压测机的 CPU、网卡、端口耗尽情况拿不到、也没法做容量池化调度。所以采用「中心控制面 + 每台压测机一个 Agent Daemon」：Agent 负责拉起 k6 子进程、采集本机资源、上报心跳，控制面负责分片、编排、聚合。K8s 模式作为第二种执行后端保留（Agent 本身可以是个 Pod）。
+
+**② AI 不直接写 k6 脚本，AI 写 TestSpec。**
+让大模型直接吐 200 行 JS，结果不可控、不可复现、改一次崩一次。做法是定义一层与语言无关的 **TestSpec（JSON）**：UI 的表单编辑器和 AI 的自然语言输入，产出的是同一个 TestSpec；再由确定性编译器把 TestSpec 编译成 k6 脚本。AI 的产出因此可校验、可 diff、可回滚。只有「高级脚本模式」才允许 AI 直接生成 JS，且必须过静态校验 + 干跑闸门。
+
+**③ 压测结论的可信度优先于功能丰富度。**
+大部分自研压测平台最终死在「数据不准」上：压测机自己先跑满了却不知道、跨实例 p95 直接平均、threshold 在每个分片各算一遍。这三点是本设计里反复处理的重点（见 §5）。
+
+**④ 观测必须两端闭合。** 只采客户端 RT，归因最多说到「服务端饱和」，说不出是 DB、线程池、GC 还是下游。必须把被测系统的 Prometheus / APM 按 `run_id` 关联进来（§6.4），否则「智能分析」只能算半成品。
+
+---
+
+## 2. 现状与痛点
+
+k6 的能力边界很清楚：
+
+| 维度 | k6 现状 | 平台需要补的 |
+|---|---|---|
+| 场景编排 | JS 代码里写 `options.scenarios` | 可视化配置 + 模板 + 版本管理 |
+| 分布式 | 不原生支持，需手工多机起 | Agent 池、自动分片、T0 对齐 |
+| 压测机监控 | 无 | 资源水位、容量计算、瓶颈识别 |
+| 执行可见性 | stdout 滚动日志 / 终端 dashboard | 实时曲线、事件时间轴、一键止损 |
+| 结果分析 | summary 文本 + Prometheus 面板 | 结论先行报告、拐点识别、基线回归对比 |
+| 脚本编写 | 需要懂 k6 API | AI 生成 + 校验 + 自愈 |
+
+一句话：k6 是发动机，缺的是仪表盘、变速箱和副驾。
+
+---
+
+## 3. 整体架构
+
+![架构图](assets/architecture.png)
+
+### 3.1 分层职责
+
+**接入层**：Web 控制台（React 18 + Vite + ECharts）、API 网关（REST + WebSocket，JWT + RBAC）、开放接口（CI 触发、Webhook、CLI）。
+
+**控制面**（Go，单体模块化起步，按模块边界可拆微服务）：
+
+- *场景服务*：TestSpec CRUD、脚本版本、参数化数据集、目标环境配置
+- *执行编排*：分片计算、启动对齐、状态机、心跳超时判定、重试与中断
+- *调度与配额*：定时任务、环境互斥锁（同一环境不允许并发压测，否则互相污染）、Agent 装箱、容量水位预留
+- *结果聚合*：跨实例指标合并、全局 threshold 复算、报告生成
+- *Agent 池与资源供应*：心跳注册、标签亲和（如 `region=sz`、`net=10g`）、容量上报；Provisioner 三种后端（静态池 / 云弹性 / K8s）负责「机器从哪来」与跑完释放
+- *策略守卫*：目标白名单、VU/RPS/时长上限、自动熔断、高危操作二次确认
+
+**AI 能力层**：统一 LLM 网关（多模型路由、提示词版本管理、Token 成本统计、全量审计）。四个能力：脚本生成、对话式编排、智能监控、智能分析。
+
+**数据面**：Agent Daemon + N 个 k6 Runner 子进程。指标走 Prometheus remote-write 直写时序库，摘要 JSON 走对象存储。
+
+**存储与观测**：PostgreSQL（元数据）、VictoriaMetrics（秒级时序，兼容 Prometheus 协议且写入性能更好）、MinIO/S3（脚本文档与报告）、Redis（队列/锁/缓存）、Loki（日志）。
+
+**横切两块**：*观测接入*（MetricsProvider，只读接被测系统的 Prometheus / APM，按 `run_id` 关联，§6.4）和 *安全边界*（Agent 侧 nftables 出站管控、DNS 锁定、密钥引用，§7）。前者决定结论能不能落到具体瓶颈，后者决定平台能不能上线。
+
+---
+
+## 4. 核心模型：TestSpec
+
+整个平台的数据中轴。UI、AI、编译器、执行编排、报告都围绕它转。
+
+```json
+{
+  "version": 1,
+  "name": "订单下单主链路",
+  "target": { "baseUrl": "${env.BASE_URL}", "env": "staging" },
+  "load": {
+    "model": "ramping-arrival-rate",
+    "stages": [
+      { "duration": "2m", "target": 50 },
+      { "duration": "5m", "target": 500 },
+      { "duration": "3m", "target": 500 }
+    ],
+    "preAllocatedVUs": 300,
+    "maxVUs": 4000,
+    "thinkTime": { "type": "random", "min": 1, "max": 3 }
+  },
+  "flow": [
+    {
+      "id": "login",
+      "method": "POST",
+      "path": "/api/login",
+      "body": { "username": "${data.user}", "password": "${data.pwd}" },
+      "extract": [{ "var": "token", "from": "json", "expr": "$.data.token" }],
+      "checks": [{ "name": "login 200", "expr": "resp.status === 200" }]
+    },
+    {
+      "id": "create-order",
+      "method": "POST",
+      "path": "/api/order",
+      "headers": { "Authorization": "Bearer ${token}" },
+      "body": { "sku": "${data.sku}", "qty": 1 },
+      "checks": [{ "name": "order 201", "expr": "resp.status === 201" }],
+      "tags": { "biz": "trade" }
+    }
+  ],
+  "data": { "source": "csv", "file": "users.csv", "strategy": "per-vu-row" },
+  "thresholds": [
+    { "metric": "http_req_duration", "selector": "name:create-order", "stat": "p95", "op": "<", "value": 800 },
+    { "metric": "http_req_failed", "stat": "rate", "op": "<", "value": 0.01 }
+  ],
+  "tags": { "team": "trade", "version": "v2.3.1" }
+}
+```
+
+设计要点：
+
+- **`load.model` 直接对齐 k6 的 6 种 executor**，编译时一对一映射，不做语义转换，避免「平台语义」和「k6 语义」两套心智模型。
+- **`flow` 是线性步骤数组**，支持变量提取（`extract`）和跨步骤引用（`${token}`）。复杂分支（if/loop/随机权重）放到「高级脚本模式」，用原生 JS 表达——80% 的压测场景是线性链路，不值得为 20% 把模型做成图灵完备。
+- **`data.strategy`** 决定参数化方式，编译后落到 `SharedArray` 的切片偏移，保证多实例下每个 VU 拿到不同数据、且不重复。
+- **`thresholds` 带 `selector`**，编译成 k6 的 tag 过滤语法（`http_req_duration{name:create-order}`）。
+
+### 4.1 从 TestSpec 到 k6 脚本
+
+编译器是确定性的模板代码（Go text/template），不是 LLM。输出形态：
+
+```js
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+import { SharedArray } from 'k6/data';
+import { randomIntBetween } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
+
+const users = new SharedArray('users', () => {
+  return __ENV.DATA_FILE ? JSON.parse(open(__ENV.DATA_FILE)) : [];
+});
+
+export const options = {
+  scenarios: {
+    main: {
+      executor: 'ramping-arrival-rate',
+      startRate: 50,
+      timeUnit: '1s',
+      preAllocatedVUs: Number(__ENV.PRE_VUS || 300),
+      maxVUs: Number(__ENV.MAX_VUS || 4000),
+      stages: JSON.parse(__ENV.STAGES || '[]'),
+    },
+  },
+  thresholds: JSON.parse(__ENV.THRESHOLDS || '{}'),
+};
+
+export default function () {
+  const user = users[(__VU * 7919 + __ITER) % users.length];
+  const resp0 = http.post(`${__ENV.BASE_URL}/api/login`,
+    JSON.stringify({ username: user.user, password: user.pwd }),
+    { tags: { name: 'login' } });
+  check(resp0, { 'login 200': (r) => r.status === 200 });
+  const token = resp0.json('data.token');
+
+  const resp1 = http.post(`${__ENV.BASE_URL}/api/order`,
+    JSON.stringify({ sku: user.sku, qty: 1 }),
+    { headers: { Authorization: `Bearer ${token}` }, tags: { name: 'create-order' } });
+  check(resp1, { 'order 201': (r) => r.status === 201 });
+
+  sleep(randomIntBetween(1, 3));
+}
+```
+
+关键点：**所有可变参数走 `__ENV` 注入**，脚本本身在多次执行之间字节级不变。这样脚本可以按 hash 缓存到 Agent 本地，也便于「同脚本不同负载」的对比测试。
+
+---
+
+### 4.2 造数与请求合法性
+
+真实压测 80% 的工时不在「发请求」，而在「让请求合法」。这是初版最大的低估，TestSpec 补三块：
+
+- **`signer`**：声明式签名。内置 HMAC-SHA256、RSA-SHA256、MD5 拼接、时间戳 + nonce 组合，参数从请求体或上下文按 JSONPath 取，编译期生成 `k6/crypto` 代码。自定义算法在「高级脚本模式」里注入片段。
+- **`setup` / `teardown`**：整场执行前后各跑一次（k6 原生语义，只在单个实例执行）。典型用途：批量造 1 万条测试账号、预热缓存、跑完按标签批量删数据。
+- **`correlate`**：上一步响应字段映射到下一步请求体路径，补齐 `extract` 只能提变量、不能定位到请求体的问题。
+
+```json
+"signer": {
+  "algo": "hmac-sha256",
+  "secretRef": "secret.sign.order",          // 引用密钥库，不落明文
+  "template": "appId=${appId}&ts=${ts}&nonce=${nonce}&body=${rawBody}",
+  "headers": { "X-Sign": "${sign}", "X-Ts": "${ts}", "X-Nonce": "${nonce}" }
+},
+"setup": {
+  "concurrency": 20,
+  "steps": [
+    { "id": "seed-users", "method": "POST", "path": "/internal/seed",
+      "body": { "count": 10000, "tag": "load-${run_id}" } }
+  ]
+},
+"teardown": {
+  "steps": [
+    { "id": "cleanup", "method": "DELETE", "path": "/internal/seed?tag=load-${run_id}" }
+  ]
+}
+```
+
+`${run_id}` 是关键：造出来的数据带本次执行的唯一标记，清理只删自己的，绝不误伤别人的数据，也不会因为并发执行互相踩。
+
+### 4.3 数据生命周期
+
+- **造**：setup 阶段批量生成，全部打 `run_id` 标签
+- **用**：`SharedArray` + VU 索引切片，跨实例靠 `execution-segment` 保证不重叠
+- **清**：teardown 按标签删除；teardown 失败要重试并告警，不允许多人「压完就走」
+- **兜底**：测试环境侧对压测数据设 TTL（如 24 小时归档），平台不作为唯一防线
+
+### 4.4 断言分两层
+
+`checks` 只判「HTTP 通不通」，业务对不对是另一回事——返回 200 但 body 里 `code: 50001` 是压测里最常见的假通过。
+
+- **协议层**：status、header、响应耗时
+- **业务层**：JSONPath 断言（`code == 0`、`data.orderId != null`）、列表长度、字段类型
+- **数据层**（可选）：抽样回查数据库确认落库一致，命中率 1%
+
+两层都通过才计入 `checks` 成功率，报告里分开统计，避免「99.9% 成功率」掩盖业务错误。
+
+---
+
+## 5. 分布式执行设计（最容易做错的部分）
+
+### 5.1 分片策略
+
+按 executor 类型分别处理，不能一刀切：
+
+| k6 executor | 分片方式 | 说明 |
+|---|---|---|
+| `constant-vus` | `vus_i = total / N` | 简单均分 |
+| `ramping-vus` | stages 不变，`vus_i = target / N` | 曲线形状保持一致，纵轴压缩 |
+| `constant-arrival-rate` | `rate_i = rate / N` | 按速率均分，`preAllocatedVUs_i` 按比例 |
+| `ramping-arrival-rate` | stages 的 `target / N` | 同上 |
+| `per-vu-iterations` | `--execution-segment 0:1/N` | 迭代空间切分，避免重复执行 |
+| `shared-iterations` | `--execution-segment 0:1/N` | 同上 |
+
+`execution-segment` 是 k6 原生能力，`k6 run --execution-segment "0:1/4" --execution-segment-sequence "0,1/4,2/4,3/4,1"` 会把 VU 编号空间和迭代空间切成互不重叠的区间。**用在迭代型场景里是唯一正确的做法**——如果靠脚本内自己算 offset，很容易出现某实例多跑、某实例空转。
+
+### 5.2 启动对齐（T0 barrier）
+
+多实例压测最隐蔽的坑：各机启动时间差 3~8 秒，arrival-rate 场景下前几秒速率是零、后面又叠加，曲线完全失真。
+
+做法：
+
+1. 控制面算出 `T0 = now + 20s`（覆盖下发 + 拉脚本 + 进程冷启动的耗散）
+2. Agent 用 `k6 run --paused --address 127.0.0.1:6565` 启动，此时 k6 已加载脚本但未开跑
+3. Agent 把「已就绪」回报控制面，控制面确认 N 个分片全部就绪
+4. 到 T0 前 500ms，控制面对各 Agent 下发 unpause；Agent 调 `PATCH /v1/status {"paused": false}`
+5. 任一 Agent 未按时就绪 → 整个执行进入 `SYNC_FAILED`，重试一次，仍失败则降级为 N-1 分片并把实际分片数记入报告
+
+各压测机必须跑 NTP/chrony，偏差 > 200ms 直接拒绝入库。
+
+### 5.3 指标聚合：三个必须做对的地方
+
+这是「平台结论不可信」的头号来源。
+
+**① 比率指标不能取平均。** 实例 A 发了 100 个请求错 1 个，实例 B 发了 10000 个请求错 100 个，平均错误率是 0.5%+1%÷2 ≈ 不算对——真实值是 101/10100 ≈ 1%。必须用计数合并：`sum(http_req_failed_count) / sum(http_reqs_count)`。k6 summary 里 `metrics.http_req_failed.values` 带 `passes/fails`，取这两个数。
+
+**② 分位数不能取平均。** 两个实例 p95 分别是 200ms 和 800ms，全局 p95 不是 500ms。两种解法：
+
+- 首选：k6 输出 Prometheus 原生直方图（`k6_prometheus` 新版本支持 native histogram），时序库里用 `histogram_quantile()` 直接算全局；
+- 退路：每个实例用 `handleSummary` 输出固定桶边界的直方图（5ms~60s 指数桶），平台侧合并桶后插值。
+- 明确禁止：`avg(p95)` 这种写法出现在任何看板上。
+
+**③ threshold 必须全局复算。** k6 的 threshold 是进程内评估的，10 个分片各自评估一遍，可能出现「每个分片错误率 0.9% < 1% 全通过，但全局 0.9% 其实也通过」——反过来更常见：某分片因为冷启动抖动单独失败，全局却达标。做法是 k6 内 threshold 只作为**分片级预警**，最终通过/不通过由平台用聚合指标按同一套规则再算一次，报告里以平台结论为准。
+
+### 5.4 容量与装箱
+
+- Agent 启动时上报：CPU 核数、内存、网卡速率、历史最大 VU 承载（由平台回写）
+- Agent 心跳每 5s 上报实时水位：CPU%、内存%、网卡出/入带宽、k6 进程数、`ss -s` 的 TIME_WAIT 数、fd 使用率
+- 调度时按 `可用VU = 历史最大VU × 0.7 - 已占用` 装箱，留 30% 水位（压测机跑满时的 RT 曲线本身就不可信）
+- 容量未知的新 Agent 首次执行按保守值 500 VU 试探，跑完按实测吞吐回写
+
+内核调优是 Agent 镜像的必备项，不做的话大并发下先挂的是压测机自己：
+
+```conf
+net.ipv4.ip_local_port_range = 1024 65535
+net.ipv4.tcp_tw_reuse = 1
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_tw_buckets = 262144
+fs.file-max = 1048576
+```
+
+### 5.5 执行状态机
+
+```
+PENDING → QUEUED → PROVISIONING → SYNCING → RUNNING → COMPLETED
+                        ↓            ↓         ↓
+                    FAILED      SYNC_FAILED  ABORTED(用户/AI/熔断)
+```
+
+- 状态迁移全部落库 + Redis 分布式锁，保证幂等（Agent 重连重复上报不会造成状态乱跳）
+- 心跳超时 15s 判 `AGENT_LOST`，编排器把该分片标记为数据缺失，报告里降级标注「覆盖度 87%，结论置信度中」
+- 停止分两种：`graceful`（k6 `PATCH /v1/status {"stopped": true}`，让它把 summary 吐完）和 `force`（SIGKILL，无摘要）
+
+---
+
+### 5.6 压力机从哪来：Provisioner 与容量反算
+
+设计初版把「Agent 池已存在」当成了默认假设，但「我要 10 台压力机」这句话里其实藏着三个问题：**机器从哪来、10 台够不够、怎么在 T0 前全部就位。**
+
+#### 三层抽象
+
+```
+Provisioner   机器从哪来        Acquire(n, constraints) / Release(agents)
+   └ Agent    机器上的守护进程   拉脚本、起 k6、采资源、报心跳
+        └ Runner   一个 k6 进程   绑核、独立端口、独立 execution-segment
+```
+
+Orchestrator 只跟 `Provisioner` 接口打交道，不关心背后是物理机、云主机还是 Pod：
+
+| 后端 | 实现方式 | 就绪耗时 | 适用场景 |
+|---|---|---|---|
+| **StaticPool**（默认） | 10 台常驻机预装 Agent，systemd 拉起 | < 1s，零拉起 | 日常回归、内网长期压测 |
+| **CloudProvisioner** | 调 ECS/EC2/CVM API 建机，cloud-init 注入 token 与 `run_id` 装 Agent | VM 40~90s；容器 3~8s | 大促前临时扩容、跨地域施压 |
+| **K8sProvisioner** | 每分片一个 Job/Pod，或直接用 k6-operator 的 TestRun CRD | 3~10s | 已有 K8s，压测机与被测服务同集群 |
+
+#### 10 台的具体启动过程
+
+![启动时序](assets/agent-startup.png)
+
+关键在 **③ 就绪屏障**：控制面必须收齐 10 个 `/ready` 才广播 unpause。任一台没到，宁可降级到 9 台重算速率，也不让 9 台先跑起来——时间轴一错位，后面所有曲线都没法解释。
+
+#### 容量反算：10 台到底够不够
+
+用户说「要 10 台」，平台得能回一句「其实 4 台就够，10 台是浪费」。发起前按三项约束取最紧的那个：
+
+- **带宽**：`RPS × 平均响应体 × 8 × 2`（双向）。1Gbps 网卡按 60% 实用算 75MB/s，响应体 20KB 时单机约 **3750 RPS**
+- **端口**：短连接场景 `RPS × 连接存活秒数 < 28000`（可用端口扣掉 TIME_WAIT 占用）。5000 RPS × 60s = 30 万端口，单机必爆 → 要么开 keep-alive，要么拆到 11 台以上
+- **CPU/VU**：简单 GET 每核 300~500 VU；带签名、加解密、多跳请求的复杂脚本每核 80~150 VU。16 核机跑复杂脚本约 2400 VU，RT 100ms 即约 **24000 RPS**
+
+算例（16C32G / 1Gbps 网卡 / 响应 20KB / 复杂链路）：
+
+```
+单机有效能力 ≈ min(3750 带宽, 2400×10 CPU, 端口) ≈ 3000 RPS
+留 30% 水位 → 单机建议 2100 RPS
+
+目标 20000 RPS → 10 台刚好（10 × 2100 = 21000）
+目标  8000 RPS → 4 台就够，10 台纯属浪费
+```
+
+这套估算是静态经验值。第一次在某个环境跑完后，把**实测单机吞吐**回写到 `agent.max_rps_est`，后续按实测值算，误差能收到 10% 以内。
+
+#### 失败与降级
+
+| 情况 | 处理 |
+|---|---|
+| 弹性建机部分失败（8/10 成功） | 重试 2 次；仍缺则按 8 台重算分片速率继续，报告标注「实际 8 台，覆盖度 80%」 |
+| Agent 已注册但 `/ready` 超时 | 该台剔除，同上降级；同时标记 `drain` 待排查 |
+| 运行中 Agent 掉线 | 其余分片继续，缺失分片在报告里标注，结论置信度降为中 |
+| 10 台全部就绪失败 | `SYNC_FAILED`，直接失败并给出原因，不浪费压测窗口 |
+
+弹性模式还要两道成本闸门：单次执行最大实例数（默认 20）、每台实例 `max_lifetime`（默认 2 小时强制回收），避免「忘关机器压了一夜」的账单。另外 AGENT 必须跑 chrony，与 NTP 偏差超过 200ms 的节点拒绝加入本次执行。
+
+---
+
+### 5.7 k6 版本与扩展管理
+
+不同场景会用到不同的 k6 主版本，以及需要自己 build 的扩展（`xk6-output-kafka`、`xk6-redis`、gRPC 增强包）。混用版本会让指标定义不一致，属于「脏数据」来源，必须强硬管理：
+
+- Agent 侧多版本并存：`/opt/k6/0.54.0/k6`、`/opt/k6/xk6-kafka-0.54.0/k6`，`current` 软链指向默认版本
+- TaskSpec 携带 `k6_version` 字段；Agent 找不到指定版本时**直接拒绝执行并上报**，不做自动降级
+- 每台 Agent 心跳上报已装版本清单，场景编辑页只允许选择「全池可用」的版本
+- 扩展由平台统一 build（CI 里跑 `xk6 build`），产物入对象存储，Agent 按需拉取，避免各机手工编译
+
+### 5.8 测试类型与 profile
+
+设计初版只覆盖了「负载测试」，但四类测试的判据、配额、数据保留完全不同，必须分开建模：
+
+| 类型 | 目的 | 典型时长 | 判据 | 配额与保留 |
+|---|---|---|---|---|
+| `load` | 验证目标负载下是否达标 | 10~30min | p95/p99、错误率 | 常规 |
+| `stress` | 找容量拐点 | 20~60min | 拐点 RPS/VU、拐点后是否可恢复 | 常规，需预约 |
+| `soak` | 内存泄漏、连接池衰减 | 2~12h | RT 随时间斜率、RSS 单调性、错误率漂移 | 独立配额，指标 10s 降采样 |
+| `spike` | 抗突发能力 | 10~20min | 错误峰值、恢复时间 | 常规 |
+
+soak 和 load 的结论逻辑必须分开：soak 不看「p95 是否达标」，只看「p95 随时间的斜率是否显著为正」「内存 RSS 是否单调上升」。用 load 的判据去评 soak，报告会说一堆正确的废话。
+
+---
+
+## 6. 实时监控设计
+
+### 6.1 采集内容
+
+| 层 | 指标 | 频率 |
+|---|---|---|
+| 压测机 | CPU/内存/网卡带宽/TIME_WAIT/fd/k6 进程数/上下文切换 | 5s |
+| k6 执行 | `http_reqs`、`http_req_duration`(p50/90/95/99)、`http_req_failed`、`vus`、`iterations`、`dropped_iterations`、`iteration_duration` | 1s |
+| 业务链路 | 按 `name` / `biz` tag 拆分的单接口指标 | 1s |
+| 平台 | Agent 队列深度、任务等待时长、存储写入延迟 | 10s |
+
+前端走 WebSocket 增量推送（后端从 VictoriaMetrics 做 1s 滚动查询，100ms 批次合并推送），避免每个浏览器直连时序库。
+
+### 6.2 智能判定：规则先行，LLM 解释
+
+不逐秒调 LLM——成本扛不住，延迟也扛不住。分层：
+
+**第一层：硬规则（本地计算，毫秒级）**
+
+| 观测 | 判定 | 动作 |
+|---|---|---|
+| `dropped_iterations > 0` 持续 10s | 压测机打不满目标速率，**本轮数据不可信** | 黄色告警 + 建议扩容 Agent |
+| Agent CPU > 85% 且 RT 同时上升 | 客户端侧瓶颈 | 红色告警 + 标记结果效力降低 |
+| error_rate 连续 30s > 阈值 | 服务端异常或过载 | 自动熔断（可配置） |
+| 网卡出带宽 > 80% 线速 | 网络瓶颈 | 黄色告警 |
+| TIME_WAIT > 3 万 | 端口即将耗尽 | 黄色告警 + 提示内核参数 |
+
+**第二层：统计变点（服务端计算，秒级）**
+对 p95 序列跑 EWMA（α=0.3）+ CUSUM 变点检测，识别「性能陡降点」。这是压测最有价值的产出——**容量拐点**：在 T 时刻、VU=X、RPS=Y 时 p95 从 180ms 跃升到 900ms。平台自动打点标注在曲线上。
+
+**第三层：LLM 诊断（事件驱动，仅在规则命中或变点出现时调用）**
+输入结构化上下文：最近 120s 指标摘要、Top5 错误消息聚类、Agent 资源快照、历史同类执行表现。输出 ≤3 句话的诊断 + 1 个建议动作。不喂原始时序数据（token 浪费且噪声大）。
+
+### 6.3 看板布局
+
+执行详情页四象限：左上实时 RT 分位曲线（带拐点标注）、右上 RPS/VU 双轴、左下错误率与错误 TopN、右下压测机资源热力条。底部事件时间轴（启动/扩容/告警/熔断/拐点），支持回放。
+
+---
+
+### 6.4 被测系统侧观测（端到端归因）
+
+只采客户端指标，归因链条走到「服务端容量饱和」就断了。要能说出「DB 连接池打满、等待队列 120、慢查询集中在 order 表」，必须接被测系统。
+
+**统一抽象**：
+
+```go
+type MetricsProvider interface {
+    Probe(ctx context.Context, target Target) (Schema, error)   // 探活 + 可用指标清单
+    Query(ctx context.Context, q Query, from, to time.Time) (Series, error)
+    Annotations(ctx context.Context, runID string) ([]Event, error) // 发布/扩缩容事件
+}
+```
+
+**本期只实现 Prometheus 协议**（兼容 Prometheus / VictoriaMetrics / Thanos / Mimir）。云 APM（ARMS、腾讯云 APM）与 OTel 链路关联作为后续可选扩展，接口留好、实现不做——这是整个平台接合面最多的一块，每个团队都不一样，先做覆盖面最大的一种。
+
+**关联方式，按精度从高到低**：
+
+1. **标签注入**（最优）：压测期间网关给请求加 `x-load-run-id`，服务端把它写进 metrics label。一次查询就是「本次压测造成的流量」，不受其它业务干扰
+2. **时间窗 + 服务名过滤**（兜底）：精度差一档，报告里标注「按时间窗关联，可能混入其它流量」
+3. **链路追踪**：k6 注入 `traceparent`，采样 1~5%，跑完能下钻到单个慢请求的完整调用链
+
+**归因要看的「服务端四联图」**：CPU / 内存、GC 停顿时长与频率、连接池使用率与等待队列、DB 慢查询数与平均耗时。再加两个：下游依赖 RT、线程池拒绝数。
+
+有了这层，归因才能从「服务端饱和」细化到「连接池耗尽 → 慢查询积压 → 上游超时」，这才是团队愿意为平台付费的那句话。
+
+### 6.5 错误样本留存
+
+只知道「错率 3%」，不知道错在哪，等于给了结论不给证据。排查时最想要的是失败请求的原文。
+
+- **采样**：错误的前 100 条全留 + 之后 1% 抽样 + 每个错误类型至少 3 条；单次执行样本上限 200MB
+- **采集**：`http.setResponseCallback` 里判断 `status >= 400` 或响应体命中错误特征，截取 request header（脱敏 Authorization / Cookie）+ body 前 2KB + response body 前 4KB
+- **传输**：本地攒批，30s 压一个 gzip 上 MinIO，路径 `runs/<run_id>/errors/<agent>/<seq>.jsonl.gz`
+- **脱敏**：手机号、身份证、token 正则替换；密钥类字段直接丢弃，不入库
+- **展示**：报告按「错误类型 × 接口」聚合，点开可看原文，支持与正常样本对比
+
+---
+
+## 7. 安全与隔离
+
+压测平台的本质是「合法的 DDoS 工具」，安全边界的重要性高于功能。
+
+**出站管控（硬边界）**。应用层白名单不够——脚本是任意代码，一句 `http.get("http://10.0.0.5/admin")` 就能绕过。Agent 侧必须做三层：
+
+- **nftables 出站规则**：只放行目标白名单的 IP:port，其余 DROP。规则按任务动态下发，任务结束立即清空
+- **DNS 解析锁定**：域名先解析再校验（不在内网保留段，除非显式允许），把结果 IP 写进 nftables，杜绝 DNS rebinding
+- **禁用高危目标**：云元数据地址 `169.254.169.254`、控制面自身端口、其它 Agent 的端口，硬编码拒绝
+
+**多租户隔离**：项目级资源配额（VU·小时、并发生数、存储）、环境级互斥锁（同环境同时只有一个执行）、数据可见性默认项目内（跨项目需显式授权）。
+
+**密钥管理**：签名密钥、目标系统账号不进脚本明文，TestSpec 里用 `secretRef` 引用平台密钥库（Vault / KMS）。运行时由 Agent 解密，通过环境变量注入 k6 进程，进程退出后立即清理。
+
+**审计**：所有写操作（建场景、发起、停止、改策略、AI 发起、改白名单）落审计日志，保留 180 天，含操作人、IP、before/after。
+
+**生产环境：本期不开放**。`feature_flags.allow_prod_test` 默认 `false`，`is_prod=true` 的环境直接拒绝创建执行，不进入审批流程。开关打开后才启用「二次人工审批 + 流量不超过线上峰值 5% + 独立一键停止通道 + 不允许 AI 自主发起」——这部分本期只留设计，不实现代码。
+
+因此本期的安全重心是前四条：**防止压测机乱打到内网其它服务、防止偷云凭证、防止脚本带明文密钥外泄、出事后能追溯**。
+
+---
+
+## 8. AI 设计
+
+### 8.1 AI 网关
+
+一个内部服务，所有 AI 调用统一入口：
+
+- 多模型路由：复杂生成用强模型，报告润色/分类用轻模型，按任务类型配置
+- 提示词版本化存储 + A/B，prompt 改动可回归
+- 全量会话落库（谁、什么时候、输入什么、输出什么、采纳与否）
+- Token 成本按项目/用户统计，设月度配额
+- 输出全量过敏感信息过滤（避免把压测目标的内网地址、账号密码带进第三方模型）
+
+### 8.2 能力一：脚本生成
+
+**输入三档**：自然语言描述 / 接口文档（OpenAPI 3、Postman 集合、HAR、cURL）/ 已有脚本改造。
+
+**流水线（7 步，前 5 步全自动）**：
+
+1. *意图解析* → 结构化 TestSpec 草稿
+2. *RAG 检索*：从脚本模板库、历史执行、团队规范（如「所有域名必须走 `${env.BASE_URL}`」）里取 2~3 个 few-shot
+3. *生成*：LLM 输出 TestSpec JSON（严格 JSON Schema 约束，用结构化输出模式）
+4. *静态校验*：JSON Schema 校验 → 编译成 k6 脚本 → esbuild 语法解析 → 规则检查（禁硬编码域名/IP/密钥、禁 `k6/x` 本地文件读取、metrics 命名规范）→ `k6 inspect` 校验 options 合法性
+5. *干跑*：`k6 run --vus 1 --iterations 1`，验证链路能通、extract 变量能取到。**打到哪里**按三级策略决定（见下）
+6. *自愈*：任一步失败，把错误原文回灌给 LLM 修复，最多 3 轮
+7. *人工确认*：并排 diff 展示 TestSpec 与生成脚本，确认入库（版本化，可回滚）
+
+**为什么把编译分离出来**：LLM 只负责「业务语义 → 结构化意图」，模板负责「意图 → 可运行代码」。这样模型升级或换模型时，脚本风格保持稳定；生成结果的 diff 也只出现在语义层，review 成本低一个数量级。
+
+**质量评估**：维护 20~30 个「黄金用例」（典型登录链路、带签名的开放 API、文件上传、WebSocket 长连接、gRPC 等），每次改 prompt 或换模型跑一遍回归，看三个数：语法通过率、干跑通过率、人工采纳率。
+
+**干跑打到哪里**（初版悬空的地方）。不能打目标环境，会写脏数据；纯 mock 又验不出真问题。三级策略：
+
+| 级别 | 条件 | 做法 | 验出什么 |
+|---|---|---|---|
+| L1 只读探针 | 场景配置了 `readonlyProbe` | 打测试环境的只读接口 | 真实连通性、真实鉴权 |
+| L2 内置 mock | 无只读接口 | 平台内置 mock 服务，由 OpenAPI 自动生成响应与常见错误码 | 语法、变量提取、链路顺序 |
+| L3 仅静态检查 | 连 OpenAPI 都没有 | 不干跑，报告标注「未干跑，链路正确性未经验证」 | 语法与 options |
+
+L2 的 mock 服务还有一个副产品：作为「黄金用例」的固定靶子，让脚本生成的回归测试不依赖真实环境。
+
+### 8.3 能力二：对话式编排
+
+Function Calling 暴露给模型的能力（每个都过策略守卫）：
+
+| 工具 | 说明 |
+|---|---|
+| `search_scenarios` | 检索已有场景 |
+| `draft_test_spec` | 生成/修改 TestSpec 草稿 |
+| `estimate_capacity` | 按历史数据 + Agent 池容量给出建议 VU/时长 |
+| `validate_script` | 触发静态校验 + 干跑 |
+| `start_test` | 发起执行（**高危**） |
+| `stop_test` | 停止执行 |
+| `get_run_status` | 查状态与实时指标 |
+| `query_metrics` | 按 PromQL 语义查询聚合指标 |
+| `compare_with_baseline` | 与历史基线对比 |
+
+**安全边界（不可协商）**：
+
+- 目标域名必须在项目白名单内，`prod` 环境需要「双人确认」标记
+- 硬上限：单次 ≤ 5000 VU、≤ 10000 RPS、≤ 60 分钟、同时运行 ≤ 3 个执行
+- `start_test` 一律走「先出预估单（VU/时长/预估请求量/目标环境）→ 用户点确认」两步，AI 不能自我确认
+- AI 的所有写操作留审计日志，可追溯到会话 ID
+
+对话示例：
+
+> 「上个月那套下单链路，按 800 RPS 跑 10 分钟，看看 2.3.1 版本有没有回归」
+> → 检索到场景 `订单下单主链路 v3`，估算需 4 台 Agent（当前空闲 5 台），生成预估单，用户确认后 T0 对齐启动，结束后自动与 v2.3.0 基线对比，p95 上升 12% 标红。
+
+### 8.4 能力三：智能监控
+
+见 §6.2 三层结构。补充两点：
+
+- **拐点自动标注**：变点检测命中后，自动在报告里生成一条「容量拐点：Y RPS @ X VU」的结论，并给出该点前后 30s 的指标对照表。这是从「给一堆图」升级到「给一个数」的关键。
+- **异常自愈动作**：`dropped_iterations` 高时，如果池里有空闲 Agent，自动扩容分片（k6 运行中无法加 VU 上限以外的容量，所以实现上是「拉起新分片接管后续阶段」——对 `ramping-arrival-rate` 可行，对 `constant-vus` 不可行，需在执行前就定好）。这条能力标为 P3，价值高但实现复杂。
+
+### 8.5 能力四：智能分析
+
+报告结构固定为「结论先行」：
+
+```
+1. 一句话结论      通过 / 未通过 / 结论存疑（附原因）
+2. 关键指标         达标项、未达标项、容量拐点
+3. 曲线              RT 分位 / RPS / 错误率 / 压测机资源（四联图）
+4. 异常与错误        TopN 错误聚类 + 首次出现时间 + 涉及接口
+5. 瓶颈归因         客户端侧 / 服务端侧 / 依赖侧 / 网络侧（附判定依据）
+6. 与基线对比       p95 Δ、错误率 Δ、吞吐 Δ，标出统计显著的变化
+7. 优化建议         3 条以内，按 ROI 排序
+```
+
+**归因决策树（工程化，不靠 LLM 自由发挥）**：
+
+```
+压测机 CPU > 85% ?
+├─ 是 → 客户端瓶颈：结论降级，建议扩容重跑
+└─ 否 → dropped_iterations > 0 ?
+        ├─ 是 → 施压能力不足，同上
+        └─ 否 → RT 随负载单调上升且 RPS 见顶 ?
+                ├─ 是 → 服务端容量饱和，报出拐点（最核心结论）
+                └─ 否 → error_rate 突增且集中在特定接口 ?
+                        ├─ 是 → 定位到接口/依赖，看是否 5xx 或超时
+                        └─ 否 → 平稳通过，给容量余量建议
+```
+
+LLM 只负责把这个决策树的输出翻译成人话、补充业务语义（比如「create-order 的 p99 突增与库存服务超时时间吻合」），**判定逻辑本身在代码里**。理由：归因结论会进技术决策，必须是可复现、可审计的。
+
+**结论必须可核对**。光靠 prompt 里写「不要编造」没用，要用结构约束兜住——每条结论绑定证据断言：
+
+```json
+{
+  "text": "create-order 的 p99 在 800 RPS 后劣化 4.8 倍，同期服务端连接池等待队列从 3 升至 118",
+  "evidence": [
+    { "source": "client", "metric": "http_req_duration", "selector": "name:create-order",
+      "stat": "p99", "from": "180ms", "to": "864ms", "at": "T+4m12s" },
+    { "source": "server", "metric": "db_pool_wait_queue", "service": "order-svc",
+      "from": 3, "to": 118, "at": "T+4m20s" }
+  ]
+}
+```
+
+前端把 `evidence` 渲染成可点击的跳转，点一下定位到该时刻的曲线和该条服务端指标。**没有 evidence 的结论直接丢弃**，比任何提示词技巧都有效。同一条报告里，模型给出的定性判断（「疑似锁竞争」）要标成「推测」并与「事实」区分渲染。
+
+**基线管理**：每个场景维护「基线 = 最近一次达标执行的指标快照」。新执行自动与基线对比，变化超过阈值（p95 ±10%、错误率 ±0.5pp）即标记回归。这块不依赖 LLM 也能跑，LLM 负责解释「为什么可能变慢了」。
+
+---
+
+## 9. 数据模型
+
+核心表（PostgreSQL）：
+
+```
+project          项目：id, name, owner, quota_vu, quota_monthly_cost
+environment      目标环境：id, project_id, name, base_url, allow_list(域名白名单), is_prod
+scenario         场景：id, project_id, name, spec_json, spec_version, tags
+script_version   脚本版本：id, scenario_id, version, code_hash, code_text, compiled_by(ai|ui), created_at
+test_run         执行：id, scenario_id, spec_snapshot_json, status, started_at, ended_at,
+                 total_vus, total_rps, agent_count, conclusion(pass|fail|doubtful), baseline_run_id
+test_run_shard   分片：id, run_id, agent_id, segment, vus, status, exit_code, summary_json_url
+agent            Agent：id, host, labels_json, cpu_cores, net_mbps, max_vu_est, version, last_heartbeat
+agent_metric     压测机时序列（也可直接进时序库，PG 里只留分钟级降采样）
+insight          洞察：id, run_id, type(cp_break|error_spike|client_bottleneck), t_offset, detail_json, severity
+ai_session       AI 会话：id, user_id, run_id, ability(gen|orchestrate|monitor|analyze), turns_json, tokens, cost
+ai_generation    生成记录：id, session_id, input_digest, output_json, valid_passed, dryrun_passed, adopted
+policy           策略：id, project_id, max_vus, max_rps, max_duration_sec, max_concurrent, require_approval
+```
+
+时序库指标命名约定（沿用 k6 原生名字，避免自造一套）：
+
+```
+k6_http_reqs_total{run_id, agent_id, name, status}
+k6_http_req_duration_bucket{run_id, agent_id, name, le}
+k6_http_req_failed_total{run_id, agent_id, name}
+k6_vus{run_id, agent_id}
+k6_dropped_iterations_total{run_id, agent_id}
+host_cpu_usage{agent_id}
+host_net_tx_bytes{agent_id}
+host_tcp_tw_count{agent_id}
+```
+
+**基数控制**（重要）：`name` tag 必须归一化——URL 里的 ID 段要替换成 `{id}`，否则一个 `GET /user/12345` 就能造出几万个时间线，时序库直接被打爆。编译器和 Agent 两侧都要做归一化，并且设一条硬规则：单次执行的时间线数量 > 50 万时拒绝启动并提示。
+
+补充三张表（补齐评审缺口后新增）：
+
+```
+observability_target  观测源：id, project_id, env_id, kind(prom|apm|otel), endpoint,
+                      auth_ref, label_map_json, correlate_mode(label|timewindow)
+slo                   场景级 SLO：id, scenario_id, metric, selector, stat, threshold
+error_sample          错误样本索引：id, run_id, error_type, count, sample_url, first_seen_at
+gate                  门禁记录：id, pipeline_id, commit, scenario_id, exit_code, verdict, waived_reason
+reservation           压测窗口预约：id, env_id, project_id, start_at, end_at, planned_vus
+```
+
+**保留策略**（初版只说了「分级降采样」，这里给数值）：
+
+| 数据 | 保留期 | 说明 |
+|---|---|---|
+| 秒级原始指标 | 15 天 | 按 `run_id` 维度，到期删除 |
+| 降采样（1min） | 180 天 | 用于基线对比与长期趋势 |
+| soak 测试指标 | 10s 降采样，60 天 | 长时序体积大，单独策略 |
+| 摘要 JSON / 报告 | 永久 | 体积小，是长期资产 |
+| 错误样本 | 30 天 | 体积最大的一项 |
+| 日志 | 7 天 | |
+| 审计 | 180 天 | 合规要求 |
+
+容量估算：一次执行 10 台 × 60 条时间线 × 600 个点 = 36 万点，VM 压缩后约 1~2MB。每月 100 次也就 200MB，秒级保留 15 天毫无压力。真正吃空间的是错误样本和 soak，所以这两项单独设限。
+
+---
+
+## 10. 接口设计
+
+```
+POST   /api/v1/scenarios                    创建场景（body: TestSpec）
+GET    /api/v1/scenarios/:id/versions       版本列表
+POST   /api/v1/scenarios/:id/compile        编译预览（返回 k6 脚本）
+POST   /api/v1/scenarios/:id/validate       静态校验 + 干跑
+
+POST   /api/v1/runs                         发起执行（body: scenario_id, load_override, agents?, dry_run?）
+GET    /api/v1/runs/:id                     执行详情
+POST   /api/v1/runs/:id/stop                停止（body: mode: graceful|force）
+GET    /api/v1/runs/:id/report              报告（JSON / Markdown / PDF）
+GET    /api/v1/runs/:id/compare?baseline=xx 基线对比
+
+GET    /api/v1/agents                       压测机池与水位
+POST   /api/v1/agents/:id/drain             摘除节点
+
+POST   /api/v1/ai/sessions                  开一个 AI 会话
+POST   /api/v1/ai/sessions/:id/messages     SSE 流式对话
+WS     /api/v1/runs/:id/stream              实时指标与事件推送
+
+// Agent ↔ 控制面
+POST   /agent/v1/register                   注册（上报硬件与容量）
+POST   /agent/v1/heartbeat                  心跳（5s，含资源水位）
+GET    /agent/v1/tasks/:run_id              拉取任务包（脚本、ENV、分片）
+POST   /agent/v1/tasks/:run_id/ready        就绪上报（barrier）
+POST   /agent/v1/tasks/:run_id/status       状态与事件上报（gRPC 流亦可）
+```
+
+补齐后新增的接口：
+
+```
+POST   /api/v1/observability-targets        绑定被测系统的观测源（Prometheus / APM）
+GET    /api/v1/observability-targets/:id/probe  探活并返回可用指标清单
+GET    /api/v1/runs/:id/attribution         归因结果（含服务端指标快照与证据链）
+GET    /api/v1/runs/:id/errors              错误样本聚合，可下钻原文
+
+POST   /api/v1/gate/run                     CI 门禁用，同步返回结论（最长 10min）
+GET    /api/v1/gate/:id                     异步查询
+POST   /api/v1/runs/:id/waive               门禁豁免（必须带 reason）
+
+POST   /api/v1/mock/from-openapi            由 OpenAPI 生成 mock 服务（供 AI 干跑）
+POST   /api/v1/reservations                 压测窗口预约（环境 + 时间窗 + 预估资源）
+GET    /api/v1/reservations?env=xx          查看环境占用日历
+```
+
+---
+
+## 11. 前端页面
+
+1. **概览**：最近执行、达标率趋势、Agent 池水位、门禁拦截记录、待审批的预估单
+2. **场景编辑器**（核心页面）：左侧 TestSpec 表单（负载模型用可视化曲线拖拽配置），右侧代码预览，底部 AI 对话栏「帮我把每个阶段的递增改成阶梯式」。补齐后增加两个折叠面板：**签名与造数**（signer 配置 = 填几个表单，不写代码）、**观测与断言**（绑定 MetricsProvider、配置业务断言）
+3. **执行详情**：四象限实时看板 + 事件时间轴 + 分片状态表 + 一键停止；补一块「服务端联动」抽屉，展示被测系统的四联图
+4. **报告中心**：卡片列表，按结论筛选（通过/未通过/存疑），支持与任意历史执行对比；每条结论右侧有证据角标，点开定位曲线
+5. **错误样本**：按「错误类型 × 接口」聚合的分布图，点开看请求/响应原文
+6. **压测机池**：Agent 列表、资源水位条、当前承载执行、容量回写值、已装 k6 版本
+7. **预约日历**：按环境展示时间窗占用，提交前先看能不能插进去
+8. **AI 助手**：全局侧边栏，上下文可绑定某个执行
+
+---
+
+## 12. 工程骨架与本地跑通
+
+```
+k6p/
+├── cmd/            server, agent, cli
+├── internal/
+│   ├── spec/       TestSpec 模型 + JSON Schema + signer/setup 校验
+│   ├── compiler/   TestSpec → k6 脚本（模板）
+│   ├── orchestrator/ 分片、barrier、状态机
+│   ├── provisioner/ 静态池 / 云弹性 / K8s 三种后端
+│   ├── scheduler/  装箱、配额、互斥、窗口预约
+│   ├── agent/      任务执行、runner 管理、WAL、样本采集、资源采集
+│   ├── aggregate/  指标合并、全局 threshold、报告
+│   ├── observability/ MetricsProvider（prom/apm/otel）、关联、归因
+│   ├── gate/       CI 门禁判定与退出码语义
+│   ├── security/   出站策略（nftables）、DNS 锁定、密钥、审计
+│   ├── ai/         gateway, generator, analyst, tools, prompt 版本
+│   └── storage/    pg, vm, s3, redis
+├── web/            React 控制台
+├── deploy/
+│   ├── docker-compose.yml
+│   └── helm/
+└── docs/
+```
+
+本地一键起（控制面 + 依赖，Agent 需要单独装到压测机）：
+
+```yaml
+services:
+  api:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      PG_DSN: postgres://k6p:k6p@pg:5432/k6p?sslmode=disable
+      VM_URL: http://vm:8428
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+    depends_on: [pg, vm, redis, minio]
+
+  pg:    { image: postgres:16, environment: { POSTGRES_USER: k6p, POSTGRES_PASSWORD: k6p, POSTGRES_DB: k6p } }
+  vm:    { image: victoriametrics/victoria-metrics:v1.102.0, command: ["-retentionPeriod=3"] }
+  redis: { image: redis:7-alpine }
+  minio: { image: minio/minio, command: server /data --console-address ":9001" }
+
+  grafana:            # 可选，给习惯 Grafana 的同学留后门
+    image: grafana/grafana:11.1.0
+    environment: { GF_AUTH_ANONYMOUS_ENABLED: "true" }
+```
+
+Agent 侧只需要一个低依赖的 Go 二进制 + 已装好的 k6：
+
+```bash
+k6p-agent --server=https://k6p.internal --token=xxx --labels=region=sz,net=10g --max-vu=3000
+```
+
+---
+
+## 13. 与研发流程集成：CI 性能门禁
+
+这是平台价值真正兑现的地方——把性能从「专家偶尔做的活动」变成「每次发版自动执行的门禁」。初版只用一句话带过，这里单独设计。
+
+**`--gate` 模式**：目标负载的 10~20%、3~5 分钟，跑完只回一个退出码和一行结论。
+
+```bash
+k6p run --scenario order-flow --gate --baseline auto --timeout 10m
+# 0  通过
+# 1  性能未达标（阻断发布）
+# 2  压测本身没跑起来（不阻断，但要告警）
+```
+
+**退出码必须区分「不达标」和「没跑起来」**。把基础设施故障报成性能回归，一次误报就会让所有人绕过门禁——这是门禁类工具最常见的死因。
+
+**三级判定**：
+
+1. **绝对阈值**：p95 < 300ms、错误率 < 0.5%，来自场景里手工填写的 SLO
+2. **相对基线**：p95 相比基线恶化 > 10% 判失败（比绝对值更早发现问题）
+3. **趋势**：连续 3 次轻微恶化 → 警告不阻断，推给负责人判断
+
+**SLO 由场景手工填写**，平台不接外部 SLO 平台、不自动从历史数据推断阈值。服务改版后由场景负责人自己改，这个重复工作量是本期接受的成本，量大之后再考虑批量导入。
+
+**豁免机制**：允许 `--waive --reason "..."` 跳过，记录到 `gate` 表，月末统计豁免率。豁免率超过 30% 说明阈值定错了，不是团队不听话。
+
+**流水线形态**：
+
+- GitLab CI / Jenkins：`k6p` CLI 镜像进 stage，报告链接作为 artifact
+- 只跑在 PR 合并前或发版前，不要每次 commit 都跑——成本高且环境噪声大
+- 结果回写 MR 评论区，附「本次 vs 基线」对比卡片
+
+**部署事件关联**：把发布单号、镜像 tag 作为 annotation 写进时序库，报告里能直接回答「这次变慢是从哪个版本开始的」。这一条把压测和发布流程真正缝在一起。
+
+---
+
+## 14. 可靠性与降级
+
+平台自己的 SLO：控制面可用性 99.5%；执行期间指标丢失率 < 0.1%。压测本身是「一次性的、不可重来的」，跑两小时结果丢了是最伤信任的事故。
+
+**Agent 自持**。控制面挂了压测不能停：Agent 拿到任务后进入自治状态，本地保存执行计划（含结束时间），失联时按计划跑完、指标本地缓冲；控制面恢复后按 `run_id` 对账补传。
+
+**指标 WAL**。remote-write 失败时落本地盘（ring buffer，默认 20GB/台，超限丢最旧并计数告警），恢复后按时间戳补传。兜底再加一条：每个 Runner 本地落 `.json.gz` 原始摘要，结束后补导——两次机会总比一次可靠。
+
+**控制面重启恢复**。所有执行状态落 PostgreSQL。启动时扫描非终态记录：未到计划结束时间 → 尝试接管（Agent 还在跑就继续收指标）；已超时 → 标记 `ORPHANED`，用已有数据生成「部分报告」并标注覆盖度。
+
+**降级链**：
+
+| 依赖故障 | 降级行为 |
+|---|---|
+| 时序库不可用 | 看板降级为 5s 轮询 Agent 心跳里的汇总值，压测不中断 |
+| AI 网关不可用 | 生成/分析入口置灰，压测主链路不受影响（AI 是旁路，不能是依赖） |
+| 对象存储不可用 | 脚本包改为 Agent 直传（控制面中转），报告暂存本地 |
+| Redis 不可用 | 队列降级为 PG 轮询，调度变慢但可用 |
+
+**自保护**：控制面限流（单用户 QPS）、并发执行上限、报告生成队列有界。防止「有人批量提交 50 个执行」把平台自己打死——压测平台被压测请求打死是很讽刺的死法。
+
+---
+
+## 15. 演进路线
+
+| 阶段 | 范围 | 产出 | 预估 |
+|---|---|---|---|
+| **P0 能跑** | 单机多实例（本机起 2~4 个 k6 进程）、场景 CRUD、TestSpec 编译（含 signer / setup / teardown）、执行状态机、错误样本留存、基础报告 | 替代手工命令行 | 3~4 周 |
+| **P1 能扩** | Agent 池 + 静态 Provisioner、跨机分片与 T0 对齐、实时看板、压测机监控、全局 threshold 复算、出站管控、指标 WAL、**CI 门禁** | 真正可做大规模压测，且能被流程使用 | 5~6 周 |
+| **P1.5 决策点** | 上线满 4 周后看三个数：周活跃发起人数、自助发起占比、门禁拦截次数。任一不达标就停在这里，不再投入 | 决定要不要继续 | — |
+| **P2 能看** | 被测系统观测接入（先 Prometheus 协议）、端到端归因、变点检测与拐点标注、基线管理与回归对比 | 从「给数据」到「给结论」 | 4~5 周 |
+| **P3 能写** | AI 脚本生成（Spec 模式）+ 校验闸门 + mock 干跑 + 自愈、对话式发起、容量预估 | 非性能同学也能发起压测 | 3~4 周 |
+| **P4 能判** | AI 分析报告（强制证据断言）、soak 判据、自动熔断策略 | 从「给结论」到「给到可核对的结论」 | 3~4 周 |
+
+两处和初版不同的排序，理由说清楚：
+
+- **门禁提到 P1**。它是平台唯一能把价值落进流程的抓手。没有门禁，平台就是个「偶尔有人打开看看」的看板；有了门禁，每次发版都会用它。
+- **AI 整体后移到 P3/P4**。数据口径和服务端观测没做实的阶段上 AI，产出的是「看起来很专业的错误结论」，比没有结论更伤信任。
+
+建议在 P1.5 设一个硬性决策点，而不是默认往下走。大部分内部平台死在「一直做但不看使用率」。
+
+**本期明确不做**（避免范围蔓延）：压生产环境的能力、云 APM / OTel 原生对接、自动推断 SLO、对话式 AI 编排。
+
+---
+
+## 16. 踩坑清单
+
+1. **p95 取平均** —— 最常见的错误，必须用直方图合并或 native histogram。
+2. **错误率取平均** —— 用计数合并（`sum(failed)/sum(total)`）。
+3. **threshold 分片各算一遍** —— 以平台全局复算为准。
+4. **启动不同步** —— T0 barrier + `--paused`，别指望「差不多同时」。
+5. **压测机自己才是瓶颈** —— `dropped_iterations`、Agent CPU、网卡三项必须进看板，跑满时结论要降级。
+6. **端口耗尽 / TIME_WAIT 堆积** —— Agent 镜像内置内核参数调优，监控 TIME_WAIT。
+7. **label 基数爆炸** —— URL 归一化 + 时间线上限硬约束。
+8. **同一环境并发压测互相污染** —— 环境级互斥锁，排队而不是并行。
+9. **参数化数据被重复消费** —— `SharedArray` + 按 VU 索引切片，跨实例用 `execution-segment` 保不重叠。
+10. **AI 生成脚本硬编码生产域名** —— 白名单 + 硬编码检测双闸门。
+11. **`open()` 只能在 init 阶段调用** —— 数据文件必须在模块顶层读，脚本模板里要复现这个约束。
+12. **强制停止丢摘要** —— 优先 `graceful` 停，`force` 停要在报告里标注「数据不完整」。
+13. **报告只给图不给结论** —— 结论先行，一屏内看到「过没过、拐点在哪、该改什么」。
+14. **T0 写死成固定值** —— 弹性模式下建机没回来就开跑，前 2 分钟数据全是废的；T0 必须按实际供应耗时动态算。
+15. **弹性实例忘回收** —— 失败路径（异常退出、编排器重启）最容易漏，`max_lifetime` 强制回收是兜底不是可选项。
+16. **K8s 模式下 Pod 共享节点带宽** —— 压测 Pod 互相抢网卡，曲线会莫名抖动；尽量独占节点或加 `net=dedicated` 标签约束。
+17. **只校验 HTTP 200** —— 返回 200 但 body 里 `code: 50001` 是压测里最常见的假通过，必须做业务层断言（§4.4）。
+18. **造数据不带执行标记** —— 清理时按 ID 范围删，一不小心删掉别人的测试数据；统一用 `run_id` 标签（§4.3）。
+19. **门禁把「没跑起来」判成「不达标」** —— 一次误报就会让所有人学会加 `--skip`，门禁形同虚设；退出码必须区分（§13）。
+20. **把 AI 做成强依赖** —— LLM 网关超时导致压测发不出去，是设计事故；AI 必须是旁路（§14）。
+21. **白名单只做在应用层** —— 脚本是任意代码，绕过去只要一行；出站管控必须下沉到 nftables（§7）。
+
+---
+
+## 17. 设计评审与补齐情况
+
+自评审结论：主干（分层、TestSpec、分片与对齐、聚合口径）成立。共列出 13 项缺口，**本版已全部补齐**，下表保留作为追溯，最后一列是落点章节。
+
+| # | 缺口 | 影响 | 落点 |
+|---|---|---|---|
+| 1 | **被测系统侧观测未接入** | 归因只能到「服务端饱和」，说不出是 DB、线程池、GC 还是下游 | §6.4 |
+| 2 | **造数与请求合法性被低估** | 真实压测 80% 工作量在「造出合法请求」 | §4.2 / §4.3 |
+| 3 | **错误样本不留存** | 只知道错率，不知道错因，排查抓瞎 | §6.5 |
+| 4 | **Agent 出站只有应用层白名单** | 多租户下等于给每个用户一个 DDoS 工具 | §7 |
+| 5 | **指标无本地缓冲** | 时序库抖动时数据永久丢失，无法补 | §14 |
+| 6 | **CI 性能门禁只有一句话** | 平台最能产生价值的地方，却最薄 | §13 |
+| 7 | **长稳测试被 60 分钟上限挡住** | soak 要 4~24 小时，看内存泄漏与连接池衰减 | §5.8 |
+| 8 | **k6 扩展与多版本缺失** | 需要 xk6 扩展或固定版本时无法共存 | §5.7 |
+| 9 | **测试数据污染** | 压测往测试环境塞脏数据，影响其他团队 | §4.3 / §7 |
+| 10 | **AI 报告缺幻觉约束** | 归因在代码里，但文字部分仍可能编造因果 | §8.5 |
+| 11 | **AI 干跑没有 mock 目标** | 干跑打哪去？直接打目标环境会污染数据 | §8.2 |
+| 12 | **平台自身高可用未设计** | 控制面重启后 RUNNING 的执行怎么恢复 | §14 |
+| 13 | 报告分享与脱敏、LTTB 降采样、保留期数值、窗口预约 | 体验与成本问题 | §9 / §10 / §11 |
+
+补齐过程中额外发现三项，已一并处理：
+
+- **断言只有协议层**（§4.4）：200 不等于业务成功，这是压测假通过的头号来源
+- **AI 是旁路不能是依赖**（§14）：LLM 网关故障不能阻断压测
+- **门禁误报会摧毁信任**（§13）：退出码必须区分「不达标」与「没跑起来」
+
+## 18. 自研 vs 采购
+
+判断依据不是「能不能做」，而是「做出来会不会有人用」。
+
+| 方案 | 成本 | 上手 | 内网压测 | 多实例 | 协作与报告 | 适合 |
+|---|---|---|---|---|---|---|
+| Grafana Cloud k6 | 按 VU-hour 计费 | 5 分钟 | 不支持（SaaS） | 支持 | 支持 | 无内网要求、预算充足 |
+| 阿里云 PTS / 腾讯压测大师 | 按量付费 | 1 小时 | 需 VPC 打通 | 支持 | 支持 | 已有云上资源、短期项目 |
+| k6 OSS + Grafana | 免费 + 2 周自搭 | 半天 | 支持 | 手工 | 无 | 个人 / 小团队 |
+| k6-operator | 免费 | 1 天 | 支持（需 K8s） | 支持 | 无 UI | 已有 K8s 的团队 |
+| **自研（本方案）** | MVP 约 3.5 人月，全量 10~12 人月，年维护 0.5 人 | 建成后最低 | 支持 | 支持 | 支持 | 压测是常态化流程、有内网要求 |
+
+**不建议自研的判据**（命中任意两条就该放弃）：
+
+- 研发团队 < 10 人，或压测频率 < 每月 5 次
+- 没有内网压测诉求，公网压测够用
+- 没有愿意长期维护的人（平台会腐烂，比不做更糟）
+- 组织里没有「性能即门禁」的执行力——做出来也没人会因为压测不达标而挡住发布
+
+**如果决定自研，顺序建议调整为**：P0（单机多实例 + UI + 报告）→ P1（Agent 池 + 实时监控 + 门禁）→ 然后停下来看使用率 → 再决定要不要投 AI。AI 在数据不准的阶段会放大错误，投入产出为负。
+
+## 19. 已确认的决策
+
+以下三条由项目负责人确认，本期设计按此收敛：
+
+| 问题 | 决策 | 影响 |
+|---|---|---|
+| 被测系统用什么观测体系 | **只接 Prometheus 协议** | 兼容 Prometheus / VictoriaMetrics / Thanos / Mimir；云 APM 与 OTel 链路留接口不做实现（§6.4） |
+| 是否允许压生产 | **暂不允许** | `allow_prod_test=false`，生产环境直接拒绝创建执行；双人审批与 5% 限流只留设计（§7） |
+| SLO 从哪来 | **场景里手工填写** | 不接外部 SLO 平台、不自动推断阈值；门禁与报告都用这组手填值（§9、§13） |
+
+已定但需要留意的默认选择：
+
+- **控制面语言 Go**：Agent 侧必然用 Go（要和 k6 进程、gopsutil 打交道），控制面同栈复用成本最低
+- **时序库 VictoriaMetrics**：兼容 Prometheus 协议，写入性能与压缩比优于 InfluxDB；已有 Prometheus 生态可直接接
+- **AI 不绑定厂商**：网关层可切；涉及内网地址等敏感信息时走私有化部署模型
+- **保留 Grafana 只读接入**：自研看板覆盖 90% 场景，同时给需要自定义面板的同学留个口子
+
+两个已知代价，记在这里免得上线后踩：
+
+1. **Prometheus 依赖业务埋点**：被测服务没有暴露对应指标时，服务端瓶颈看板是空的。平台只负责取数，不负责帮业务埋点
+2. **不压生产 → 环境规格差异**：压测目标是测试环境，资源规格可能与生产不同，拐点只能做参考，需要人工换算

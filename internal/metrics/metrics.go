@@ -83,7 +83,11 @@ type Aggregate struct {
 	ByStep            map[string]*Stat `json:"byStep"`
 	P95Method         string           `json:"p95Method"`
 	Partial           bool             `json:"partial"`
-	MissingShards     []string         `json:"missingShards,omitempty"`
+	// Estimated 表示这份聚合是从实时采样推算的，而不是 k6 的原始摘要。
+	// 它的用途是「别让被中止的执行显示成全 0」，不能用来判定达标。
+	Estimated     bool     `json:"estimated,omitempty"`
+	EstimateNote  string   `json:"estimateNote,omitempty"`
+	MissingShards []string `json:"missingShards,omitempty"`
 }
 
 // shardSample 是一个分片的可合并样本。
@@ -579,6 +583,10 @@ const (
 // 而是降级为 doubtful —— 这就是「结论可信度优先」的落点。
 func Conclusion(results []ThresholdResult, agg *Aggregate) string {
 	if agg == nil || agg.Requests == 0 {
+		return ConclusionDoubtful
+	}
+	// 估算出来的数字不许用来判定达标：它连「一共打了多少请求」都是乘出来的。
+	if agg.Estimated {
 		return ConclusionDoubtful
 	}
 	failed := 0

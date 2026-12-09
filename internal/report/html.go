@@ -79,8 +79,15 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}
 
 	// KPI
 	if agg := rep.Aggregate; agg != nil {
+		if agg.Estimated {
+			// 数字是推算的，必须在 KPI 旁边连着说，不能只在脚注里提一句。
+			b.WriteString(`<div class="note">这些数字由实时采样推算，不是 k6 的原始摘要：` + esc(agg.EstimateNote) + `</div>`)
+		}
 		b.WriteString(`<div class="kpi">`)
 		kpi := func(label, val string) {
+			if agg.Estimated {
+				label += "（估算）"
+			}
 			b.WriteString(`<div><b>` + val + `</b><span>` + label + `</span></div>`)
 		}
 		kpi("总请求", fmt.Sprintf("%d", agg.Requests))

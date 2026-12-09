@@ -49,10 +49,28 @@ type Report struct {
 	GeneratedAt time.Time    `json:"generatedAt"`
 }
 
+// Option 是 Build 的可选输入。目前只有一项：实时采样，
+// 用来在摘要缺失时重建一份估算（见 metrics.Rebuild）。
+type Option func(*buildOpts)
+
+type buildOpts struct {
+	samples []store.Sample
+}
+
+// WithSamples 把引擎周期性落库的客户端采样交给 Build。
+func WithSamples(samples []store.Sample) Option {
+	return func(o *buildOpts) { o.samples = samples }
+}
+
 // Build 汇总分片摘要并复算阈值。
 //
 // 判定逻辑放在代码里而不是交给模型：归因结论会进技术决策，必须可复现、可审计。
-func Build(run *store.Run, shards []store.Shard, insights []store.Insight) *Report {
+func Build(run *store.Run, shards []store.Shard, insights []store.Insight, opts ...Option) *Report {
+	var o buildOpts
+	for _, fn := range opts {
+		fn(&o)
+	}
+
 	summaries := make([]*metrics.Summary, 0, len(shards))
 	missing := make([]string, 0)
 
@@ -74,8 +92,26 @@ func Build(run *store.Run, shards []store.Shard, insights []store.Insight) *Repo
 		stepIDs = append(stepIDs, s.ID)
 	}
 
-	agg := metrics.Merge(summaries, missing, stepIDs)
+	var agg *metrics.Aggregate
+	if len(summaries) == 0 {
+		// 一条摘要都没有（被中止、控制面被杀、k6 没写出文件）。
+		// 这时候报告全 0 是最糟的呈现：看起来像「压了一次什么都没发生」。
+		// 采样还在，就拿它推算一份，并明确标成估算。
+		if est, ok := metrics.Rebuild(clientPoints(o.samples), stepIDs); ok {
+			est.Shards = len(shards)
+			est.MissingShards = missing
+			agg = est
+		}
+	}
+	if agg == nil {
+		agg = metrics.Merge(summaries, missing, stepIDs)
+	}
 	ths := metrics.EvaluateThresholds(run.Spec.EffectiveThresholds(), agg)
+	if agg.Estimated {
+		for i := range ths {
+			ths[i].Note = "估算，不参与判定"
+		}
+	}
 	conclusion := metrics.Conclusion(ths, agg)
 
 	rep := &Report{
@@ -126,6 +162,10 @@ func headline(r *Report) string {
 		}
 		return "未达标"
 	default:
+		// 采样推算的数字只回答「大概打了多少」，不能当结论用。
+		if r.Aggregate != nil && r.Aggregate.Estimated {
+			return "结论存疑：没有原始摘要，下面的数字由实时采样推算"
+		}
 		// 执行级失败优先：这时候说「部分分片未产出摘要」等于把原因咽回去了。
 		if r.Status == string(store.RunFailed) && r.Error != "" {
 			return "执行失败：" + trimWords(r.Error, 120)
@@ -170,4 +210,44 @@ func trimWords(s string, max int) string {
 		return s
 	}
 	return string(r[:max]) + "…"
+}
+
+// clientPoints 把落库的客户端采样挑出来，转成 metric 层认识的形状。
+// 服务端观测（Prometheus）的序列不参与重建：它们说的是「服务端忙不忙」，不是「打了多少」。
+func clientPoints(samples []store.Sample) []metrics.ClientPoint {
+	out := make([]metrics.ClientPoint, 0, len(samples))
+	type acc struct {
+		pt  metrics.ClientPoint
+		has bool
+	}
+	byTs := map[int64]*acc{}
+	order := make([]int64, 0)
+	for _, s := range samples {
+		// 同一次采样会写多条序列（rps/p95/errorRate/vus），按时间戳归并回一个点。
+		if s.Series != store.SeriesClientRPS && s.Series != store.SeriesClientP95 &&
+			s.Series != store.SeriesClientErrorRate && s.Series != store.SeriesClientVUs {
+			continue
+		}
+		a, ok := byTs[s.TsMs]
+		if !ok {
+			a = &acc{pt: metrics.ClientPoint{TsMs: s.TsMs}}
+			byTs[s.TsMs] = a
+			order = append(order, s.TsMs)
+		}
+		a.has = true
+		switch s.Series {
+		case store.SeriesClientRPS:
+			a.pt.RPS = s.Value
+		case store.SeriesClientP95:
+			a.pt.P95 = s.Value
+		case store.SeriesClientErrorRate:
+			a.pt.ErrorRate = s.Value
+		case store.SeriesClientVUs:
+			a.pt.VUs = int(s.Value)
+		}
+	}
+	for _, ts := range order {
+		out = append(out, byTs[ts].pt)
+	}
+	return out
 }

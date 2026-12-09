@@ -39,6 +39,9 @@ func Markdown(r *Report, cmp *Comparison) string {
 		fmt.Fprintf(&b, "| 平均 RPS | %.1f |\n", a.RPS)
 		fmt.Fprintf(&b, "| p50 / p95 / p99 | %.1f / %.1f / %.1f ms |\n", a.Overall.P50, a.Overall.P95, a.Overall.P99)
 		fmt.Fprintf(&b, "| 分片 | %d / %d 有数据 |\n", a.ShardsOK, a.Shards)
+		if a.Estimated {
+			fmt.Fprintf(&b, "| 数据来源 | 实时采样推算（估算，不参与判定）：%s |\n", a.EstimateNote)
+		}
 		if a.DroppedIterations > 0 {
 			fmt.Fprintf(&b, "| 未发起的迭代 | %d（压测机未打满，结论可信度下降） |\n", a.DroppedIterations)
 		}
@@ -57,6 +60,9 @@ func Markdown(r *Report, cmp *Comparison) string {
 			}
 			if strings.HasPrefix(t.Note, "no data") {
 				mark = "无数据"
+			}
+			if strings.Contains(t.Note, "估算") {
+				mark = "估算"
 			}
 			fmt.Fprintf(&b, "| %s.%s | %.2f | %s %.2f | %s |\n", t.Metric, t.Stat, t.Actual, t.Op, t.Value, mark)
 		}

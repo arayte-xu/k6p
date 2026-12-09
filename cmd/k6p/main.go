@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/compiler"
@@ -388,10 +389,11 @@ func cmdRun(args []string) int {
 		return 2
 	}
 	shardsRows, _ := st.ListShards(ctx, run.ID)
-	rep := report.Build(final, shardsRows, nil)
+	samples, _ := st.ListSamples(ctx, run.ID)
+	rep := report.Build(final, shardsRows, nil, report.WithSamples(samples))
 	// CLI 也能看服务端观测：有 observe 配置时采样已在跑，这里只是读回来。
 	var timeline []report.TimelinePoint
-	if samples, err := st.ListSamples(ctx, run.ID); err == nil {
+	if len(samples) > 0 {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 		rep.ChangePoint = report.BuildChangePoint(samples)
@@ -468,7 +470,9 @@ func printReport(rep *report.Report) {
 		fmt.Printf("请求 %d · 平均 RPS %.1f · p95 %.0fms · 错误率 %.2f%%\n",
 			agg.Requests, agg.RPS, agg.Overall.P95, agg.ErrorRate*100)
 		fmt.Printf("分片 %d/%d 有数据 · 时长 %.1fs\n", agg.ShardsOK, agg.Shards, agg.DurationMs/1000)
-		if agg.Partial {
+		if agg.Estimated {
+			fmt.Println("数据来源: 实时采样推算（估算值，仅供参考，不参与判定）")
+		} else if agg.Partial {
 			fmt.Println("警告: 部分分片未产出摘要，结论不可信")
 		}
 	}
@@ -479,7 +483,11 @@ func printReport(rep *report.Report) {
 		for _, t := range rep.Thresholds {
 			// 没有样本时算出来的 0 几乎一定「通过」，看起来像好消息，其实是没数据。
 			if t.Note != "" {
-				fmt.Printf("  [无数据] %s %s %s %.2f（%s）\n", t.Metric, t.Stat, t.Op, t.Value, t.Note)
+				tag := "无数据"
+				if strings.Contains(t.Note, "估算") {
+					tag = "估算"
+				}
+				fmt.Printf("  [%s] %s %s %s %.2f（%s）\n", tag, t.Metric, t.Stat, t.Op, t.Value, t.Note)
 				continue
 			}
 			mark := "PASS"

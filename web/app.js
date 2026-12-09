@@ -1203,11 +1203,16 @@ function renderReport(box, rep, cmp) {
       </div>
     </div>
 
+    ${agg.estimated ? `<div class="card" style="margin-bottom:16px;border-left:4px solid #d97706">
+      <div><b>下面四个数字是推算的，不是 k6 的原始摘要</b></div>
+      <div class="muted" style="margin-top:6px">${esc(agg.estimateNote || '采样缺失')}</div>
+      <div class="muted" style="margin-top:4px">被中止、控制面被杀、摘要没写出来时，采样是唯一还活着的证据。它够回答「大概打了多少」，不够判定达标。</div>
+    </div>` : ''}
     <div class="grid cols-4" style="margin-bottom:16px">
-      <div class="card"><h3>总请求</h3><div class="kpi">${fmt(agg.requests)}</div></div>
-      <div class="card"><h3>平均 RPS</h3><div class="kpi">${fmt(agg.rps, 1)}</div></div>
-      <div class="card"><h3>p95</h3><div class="kpi">${fmtMs(agg.overall?.p95)}</div></div>
-      <div class="card"><h3>错误率</h3><div class="kpi">${((agg.errorRate || 0) * 100).toFixed(2)}<small>%</small></div></div>
+      <div class="card"><h3>总请求${agg.estimated ? '（估算）' : ''}</h3><div class="kpi">${fmt(agg.requests)}</div></div>
+      <div class="card"><h3>平均 RPS${agg.estimated ? '（估算）' : ''}</h3><div class="kpi">${fmt(agg.rps, 1)}</div></div>
+      <div class="card"><h3>p95${agg.estimated ? '（估算）' : ''}</h3><div class="kpi">${fmtMs(agg.overall?.p95)}</div></div>
+      <div class="card"><h3>错误率${agg.estimated ? '（估算）' : ''}</h3><div class="kpi">${((agg.errorRate || 0) * 100).toFixed(2)}<small>%</small></div></div>
     </div>
 
     ${cmp && cmp.baseRunId ? renderCompare(cmp) : ''}
@@ -1230,7 +1235,9 @@ function renderReport(box, rep, cmp) {
                 <td class="num">${fmt(t.actual, 2)}</td>
                 <td>${(t.note || '').indexOf('no data') === 0
                      ? '<span class="tag">无数据</span>'
-                     : (t.passed ? '<span class="tag pass">通过</span>' : '<span class="tag fail">未通过</span>')}</td>
+                     : (t.note || '').indexOf('估算') >= 0
+                       ? `<span class="tag">估算</span> <span class="muted">${esc(t.note)}</span>`
+                       : (t.passed ? '<span class="tag pass">通过</span>' : '<span class="tag fail">未通过</span>')}</td>
               </tr>`).join('') || `<tr><td colspan="5" class="muted">没有配置阈值</td></tr>`}
           </tbody>
         </table>
@@ -1244,9 +1251,9 @@ function renderReport(box, rep, cmp) {
             ${(rep.steps || []).map(s => `
               <tr>
                 <td class="mono">${esc(s.name)}</td>
-                <td class="num">${fmt(s.requests)}</td>
-                <td class="num">${fmtMs(s.p95)}</td>
-                <td class="num">${(s.errorRate * 100).toFixed(2)}%</td>
+                <td class="num">${agg.estimated && !s.requests ? '—' : fmt(s.requests)}</td>
+                <td class="num">${agg.estimated && !s.requests ? '—' : fmtMs(s.p95)}</td>
+                <td class="num">${agg.estimated && !s.requests ? '—' : (s.errorRate * 100).toFixed(2) + '%'}</td>
               </tr>`).join('') || `<tr><td colspan="4" class="muted">无数据</td></tr>`}
           </tbody>
         </table>

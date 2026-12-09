@@ -115,3 +115,43 @@ jobs:
           test "$(jq 'length' /tmp/templates.json)" -ge 4
           curl -sf http://127.0.0.1:8080/api/v1/templates/rest-crud > /tmp/tpl.json
           test "$(jq -r '.spec.flow | length' /tmp/tpl.json)" = "4"
+
+      - name: 正常执行的报告不该被标成估算
+        run: |
+          if grep -q "（估算）" /tmp/report.html; then
+            echo "有摘要的执行被当成了估算，补缺逻辑越界了"
+            exit 1
+          fi
+
+      - name: 控制面被杀之后，报告应由采样重建（不是全 0）
+        run: |
+          ./bin/k6p-server -addr :18090 -db /tmp/k6p-est.db -work /tmp/runs-est > /tmp/est-server.log 2>&1 &
+          SRV=$!
+          sleep 2
+          jq -n '{version:1,name:"采样重建",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
+                  load:{model:"constant-vus",vus:2,duration:"60s"},
+                  flow:[{id:"root",method:"GET",path:"/"}],
+                  thresholds:[{metric:"http_req_duration",stat:"p(95)",op:"<",value:3000}]}' > /tmp/est-spece.json
+          jq -n --slurpfile s /tmp/est-spece.json '{name:"采样重建", spec:$s[0]}' > /tmp/est-scn.json
+          SCN=$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/est-scn.json \
+                http://127.0.0.1:18090/api/v1/scenarios | jq -r .id)
+          RUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                -d "{\"scenarioId\":\"$SCN\",\"shards\":1}" \
+                http://127.0.0.1:18090/api/v1/runs | jq -r .id)
+          echo "run=$RUN"
+          sleep 15
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/timeline" > /tmp/est-tl.json
+          test "$(jq '.points | length' /tmp/est-tl.json)" -ge 2
+          # 直接杀进程，模拟控制面被 kill -9
+          kill -9 $SRV
+          sleep 2
+          ./bin/k6p-server -addr :18090 -db /tmp/k6p-est.db -work /tmp/runs-est >> /tmp/est-server.log 2>&1 &
+          sleep 4
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN" > /tmp/est-run.json
+          test "$(jq -r .run.Status /tmp/est-run.json)" = "orphaned"
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/report" > /tmp/est-rep.json
+          jq '{conclusion,headline,estimated:.aggregate.estimated,requests:.aggregate.requests,note:.aggregate.estimateNote}' /tmp/est-rep.json
+          test "$(jq -r .aggregate.estimated /tmp/est-rep.json)" = "true"
+          test "$(jq -r .aggregate.requests /tmp/est-rep.json)" -gt 0
+          test "$(jq -r .conclusion /tmp/est-rep.json)" = "doubtful"
+          test "$(jq -r '.thresholds[0].note' /tmp/est-rep.json)" = "估算，不参与判定"

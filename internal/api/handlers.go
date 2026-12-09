@@ -494,13 +494,13 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	}
 	insights, _ := s.store.ListInsights(r.Context(), id)
 
-	rep := report.Build(run, shards, insights)
+	// 采样既是服务端观测的来源，也是摘要缺失时重建 KPI 的唯一依据，所以先取。
+	samples, _ := s.store.ListSamples(r.Context(), id)
+	rep := report.Build(run, shards, insights, report.WithSamples(samples))
 	// 服务端观测段：没采到就是 nil，报告里不会出现空壳。
-	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
-		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
-		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
-		rep.ChangePoint = report.BuildChangePoint(samples)
-	}
+	rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+	rep.Soak = report.BuildSoak(samples, rep.DurationMs)
+	rep.ChangePoint = report.BuildChangePoint(samples)
 	writeJSON(w, http.StatusOK, rep)
 }
 
@@ -550,7 +550,8 @@ func (s *Server) scenarioTrend(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		rep := report.Build(&run, shards, nil)
+		samples, _ := s.store.ListSamples(r.Context(), run.ID)
+		rep := report.Build(&run, shards, nil, report.WithSamples(samples))
 		if rep.Aggregate == nil {
 			continue
 		}
@@ -602,7 +603,8 @@ func (s *Server) compareRun(w http.ResponseWriter, r *http.Request) {
 // comparisonFor 找同场景上一次已完成的执行作为基线，并算出对比结果。
 func (s *Server) comparisonFor(ctx context.Context, run *store.Run) *report.Comparison {
 	shards, _ := s.store.ListShards(ctx, run.ID)
-	current := report.Build(run, shards, nil)
+	samples, _ := s.store.ListSamples(ctx, run.ID)
+	current := report.Build(run, shards, nil, report.WithSamples(samples))
 
 	var base *report.Report
 	if run.ScenarioID != "" {
@@ -634,9 +636,10 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	}
 	shards, _ := s.store.ListShards(r.Context(), id)
 	insights, _ := s.store.ListInsights(r.Context(), id)
-	rep := report.Build(run, shards, insights)
+	samples, _ := s.store.ListSamples(r.Context(), id)
+	rep := report.Build(run, shards, insights, report.WithSamples(samples))
 	var timeline []report.TimelinePoint
-	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
+	if len(samples) > 0 {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 		rep.ChangePoint = report.BuildChangePoint(samples)
@@ -872,7 +875,8 @@ func (s *Server) analyzeRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shards, _ := s.store.ListShards(r.Context(), id)
-	rep := report.Build(run, shards, nil)
+	samples, _ := s.store.ListSamples(r.Context(), id)
+	rep := report.Build(run, shards, nil, report.WithSamples(samples))
 
 	if !s.ai.Available() {
 		writeErr(w, http.StatusNotImplemented, "AI 未启用：请设置 K6P_AI_KEY")

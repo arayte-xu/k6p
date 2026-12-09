@@ -1924,3 +1924,92 @@ $ k6p dryrun -f signed.json
 48. **执行级原因必须出现在用户第一眼看的地方。** 把 `run.Error` 只放进详情页的 JSON，
     等于只有写脚本的人能看见。CLI 的第一行、报告的 headline、控制台的红卡，三处都要有——
     同一件事说三遍不算冗余，这叫一致。
+
+## 30. 被中止的执行：别让它显示成全 0
+
+### 30.1 问题：报告说「什么都没发生」
+
+控制面被 kill、执行被中止、k6 没来得及写 `--summary-export`，这三种情况下报告的 KPI 全是 0：
+
+```
+总请求 0 · 平均 RPS 0.0 · p95 0ms · 错误率 0.00%
+```
+
+这不是「没有数据」，这是**一句错话**。看报告的人会得出两种结论，两种都是错的：
+「压测脚本什么都没跑」（其实是跑了 60 秒）或者「服务端零延迟」（其实这 60 秒的 p95 是 3ms）。
+
+真相是：数据一直在。`run_sample` 表里躺着引擎每 2～5 秒写一条的客户端序列
+（`client.rps` / `client.p95` / `client.error_rate` / `client.vus`）——它们本来只用来画实时曲线，
+但它们是执行过程中唯一持续落盘的东西。摘要缺失时，它们就是唯一的证据。
+
+### 30.2 取舍：能重建什么，不能重建什么
+
+| 指标 | 能不能重建 | 怎么算 |
+|---|---|---|
+| 请求总数 | 能，但是估算 | Σ(采样点 RPS × 到下一个点的时间) |
+| 失败数 / 错误率 | 能，但是估算 | Σ(该段请求数 × 该点错误率)，再除总数 |
+| p95 | 能，但是估算 | 取各采样点 p95 的中位数（采样点本身就是 k6 聚合过的分位数） |
+| 峰值 VU | 能 | 各采样点最大值 |
+| 按接口（step）拆分 | **不能** | 采样只有全局值，没有 tag 维度，只能留 0 占位 |
+| checks 通过率 | **不能** | 摘要才有 |
+
+三条硬约束：
+
+1. **空档按 15 秒封顶。** 采样间隔 2～5 秒；控制面被杀之后中间可能断 10 分钟。
+   把这段空档按最后一个 RPS 乘进去，会凭空造出几万个请求。宁可少算。
+2. **只有一个采样点时，按一个采样间隔估，并明确说「极不可靠」。**
+   刚起步就被打断的执行，能给出的信息量本来就只有这么多。
+3. **估算不参与判定。** `metrics.Conclusion` 看到 `Aggregate.Estimated` 直接返回存疑，
+   阈值明细全部标 `估算，不参与判定`。理由很简单：连「一共打了多少请求」都是乘出来的，
+   拿它去判 `p95 < 300` 只是把误差包装成结论。
+
+### 30.3 实现
+
+- `internal/metrics/rebuild.go`：`ClientPoint{TsMs,RPS,P95,ErrorRate,VUs}` → `Rebuild(points, stepIDs) (*Aggregate, bool)`。
+  输出 `Estimated=true` + `EstimateNote`，`P95Method="sampled_median"`，`Partial=true`，`ByStep` 按 stepID 建零值占位。
+- `internal/report/report.go`：`Build(run, shards, insights, opts ...Option)` 变成可变参数，
+  新增 `WithSamples(samples)`。**只有一条摘要都没有时**才走重建——
+  有摘要就以摘要为准，采样永远只是补缺，不能覆盖真数据（有单测守着这条）。
+- `internal/report/report.go` 的 `clientPoints`：把同一时间戳的多条序列归并回一个点；
+  **只取 `client.*`**，Prometheus 的服务端序列不参与——它们说的是「服务端忙不忙」，不是「打了多少」。
+- 8 个 `report.Build` 调用点全部传入样本：handlers 的 `runReport` / `trend` / `comparisonFor` / `exportReport` / `analyze`，
+  CLI 的 `run` 与本地报告。顺手把 `ListSamples` 提前到 Build 之前，一次查询同时喂观测段和重建。
+
+### 30.4 呈现：同一个数字，三种口径要同时出现
+
+估算值最危险的用法是被当成真值转发出去。所以四处都带标记：
+
+- headline：`结论存疑：没有原始摘要，下面的数字由实时采样推算`；
+- CLI：KPI 下方 `数据来源: 实时采样推算（估算值，仅供参考，不参与判定）`，阈值打 `[估算]`；
+- HTML / Markdown：KPI 区上方一条说明 + 每个 KPI 标签后缀「（估算）」，Markdown 表格多一行「数据来源」；
+- 控制台：橙色左边框卡片写明「下面四个数字是推算的，不是 k6 的原始摘要」，KPI 标题后缀「（估算）」，
+  接口维度表在估算且该步骤无数据时显示 `—` 而不是 `0`（0 会被读成「这个接口没被打」）。
+
+控制台效果（`orphaned` 执行，摘要缺失，采样 412 个请求）：
+
+![采样重建后的报告页](assets/ui-estimated.png)
+
+### 30.5 实测
+
+```bash
+# 4 VUs / 180s，跑 25 秒后 kill -9 控制面，再重启
+$ curl -s localhost:18088/api/v1/runs/$RUN/report | jq '{conclusion,headline,estimated:.aggregate.estimated,requests:.aggregate.requests}'
+{
+  "conclusion": "doubtful",
+  "headline": "结论存疑：没有原始摘要，下面的数字由实时采样推算",
+  "estimated": true,
+  "requests": 412
+}
+```
+
+对照修复前（`ui-orphan.png` 那一次）：同一类执行，KPI 是 `0 / 0.0 / 0ms / 0.00%`。
+
+### 30.6 踩坑
+
+49. **「没有数据」和「数据是 0」必须能分辨。** 报表里 `0` 是最有欺骗性的值：它看起来像测量结果，
+    实际上常常是缺省值。凡是可能缺失的量，都要有一个独立的「缺失」表达，而不是退化成 0。
+50. **估算要连着自己的可信度一起输出。** 只给数字不给口径，数字迟早会被截图转发进周报。
+    `Estimated` + `EstimateNote` 一起走完 API / CLI / HTML / Markdown / 控制台，
+    比在文档里写一句「这是估算」有用得多。
+51. **补缺逻辑不能有机会覆盖真数据。** `len(summaries)==0` 这个条件是整个特性的安全阀：
+    少一个 `==0`，一次正常的执行也可能被采样数据污染（例如摘要刚写一半）。

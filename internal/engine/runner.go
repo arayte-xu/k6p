@@ -223,15 +223,32 @@ func (h *Handle) Snapshot(ctx context.Context) (*Snapshot, error) {
 	}
 	defer resp.Body.Close()
 
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	return parseSnapshot(body)
+}
+
+// parseSnapshot 把 /v1/metrics 的响应解成实时快照。
+//
+// 两种形状都要认：真实 k6 走 JSON:API（样本在 attributes 里），
+// 早期的 mockk6 与旧版本把 values/sample 放在顶层。只认一种的后果是
+// 另一种静默全 0——图表照画，只是全是零线，比报错更难发现。
+func parseSnapshot(body []byte) (*Snapshot, error) {
 	var payload struct {
 		Data []struct {
-			ID     string             `json:"id"`
-			Metric string             `json:"metric"`
-			Values map[string]float64 `json:"values"`
-			Sample map[string]float64 `json:"sample"`
+			ID         string             `json:"id"`
+			Metric     string             `json:"metric"`
+			Values     map[string]float64 `json:"values"`
+			Sample     map[string]float64 `json:"sample"`
+			Attributes struct {
+				Values map[string]float64 `json:"values"`
+				Sample map[string]float64 `json:"sample"`
+			} `json:"attributes"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
 	}
 
@@ -241,11 +258,18 @@ func (h *Handle) Snapshot(ctx context.Context) (*Snapshot, error) {
 		if key == "" {
 			key = m.Metric
 		}
+		values, sample := m.Values, m.Sample
+		if len(m.Attributes.Values) > 0 {
+			values = m.Attributes.Values
+		}
+		if len(m.Attributes.Sample) > 0 {
+			sample = m.Attributes.Sample
+		}
 		get := func(name string) (float64, bool) {
-			if v, ok := m.Values[name]; ok {
+			if v, ok := values[name]; ok {
 				return v, true
 			}
-			v, ok := m.Sample[name]
+			v, ok := sample[name]
 			return v, ok
 		}
 		switch key {

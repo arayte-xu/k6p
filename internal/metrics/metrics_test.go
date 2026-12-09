@@ -168,6 +168,28 @@ func TestEmptySummaryIsDoubtful(t *testing.T) {
 	}
 }
 
+// 一个请求都没打出去时，阈值不能算「通过」：0 < 1000 恒真，
+// 报告会显示「阈值全过」，而实际上什么都没验。
+func TestThresholdsWithNoSamplesAreNotPassed(t *testing.T) {
+	agg := Merge(nil, nil, nil)
+	res := EvaluateThresholds([]model.Threshold{
+		{Metric: "http_req_duration", Stat: "p95", Op: "<", Value: 1000},
+		{Metric: "http_req_failed", Stat: "rate", Op: "<", Value: 0.01},
+	}, agg)
+
+	for i, r := range res {
+		if r.Passed {
+			t.Errorf("threshold %d passed without any sample", i)
+		}
+		if r.Note != "no data" {
+			t.Errorf("threshold %d note = %q, want no data", i, r.Note)
+		}
+	}
+	if got := Conclusion(res, agg); got != ConclusionDoubtful {
+		t.Errorf("conclusion = %s, want doubtful", got)
+	}
+}
+
 func TestParseSummary(t *testing.T) {
 	raw := []byte(`{"metrics":{"http_reqs":{"type":"counter","values":{"count":10,"rate":1}}},"state":{"testRunDurationMs":10000}}`)
 	s, err := ParseSummary(raw)

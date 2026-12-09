@@ -16,11 +16,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/arayte-xu/k6p/internal/agentstate"
 	"github.com/arayte-xu/k6p/internal/engine"
 )
 
@@ -73,6 +75,26 @@ func main() {
 		jobs:    map[string]*jobEntry{},
 	}
 
+	// 分片现场落盘：Agent 被 kill 时没有任何机会跑清理代码，
+	// 只能靠上一次写下的 jobs.json 在下次启动时把还活着的 k6 找回来停掉。
+	reg, err := agentstate.Open(filepath.Join(*workDir, "jobs.json"))
+	if err != nil {
+		log.Printf("[warn] open job registry: %v", err)
+	}
+	ag.registry = reg
+
+	// 先清理上一轮的残骸，再对外提供服务——否则控制面可能在我们停进程的同时派新任务。
+	if left := reg.List(); len(left) > 0 {
+		res := agentstate.StopLeftovers(context.Background(), nil, left)
+		log.Printf("recovered %d leftover shard(s): stopped=%d gone=%d", res.Total, res.Stopped, res.Gone)
+		for _, n := range res.Notes {
+			log.Printf("  - %s", n)
+		}
+		if err := reg.Clear(); err != nil {
+			log.Printf("[warn] clear job registry: %v", err)
+		}
+	}
+
 	go ag.heartbeatLoop(*control)
 
 	mux := http.NewServeMux()
@@ -80,6 +102,7 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": ag.id, "version": version, "k6": k6Ver})
 	})
 	mux.HandleFunc("POST /v1/jobs", ag.createJob)
+	mux.HandleFunc("GET /v1/jobs", ag.listJobs)
 	mux.HandleFunc("GET /v1/jobs/{id}/status", ag.jobStatus)
 	mux.HandleFunc("GET /v1/jobs/{id}/metrics", ag.jobMetrics)
 	mux.HandleFunc("POST /v1/jobs/{id}/unpause", ag.jobUnpause)
@@ -109,6 +132,8 @@ type agent struct {
 	maxVU   int
 	k6Ver   string
 	runner  *engine.Runner
+	// registry 是跨进程的现场记录，Agent 重启后靠它清残骸；可能为 nil（打开失败时）。
+	registry *agentstate.Registry
 
 	mu       sync.Mutex
 	jobs     map[string]*jobEntry
@@ -162,6 +187,19 @@ func (a *agent) createJob(w http.ResponseWriter, r *http.Request) {
 	a.jobs[shardID] = entry
 	a.mu.Unlock()
 
+	// 记录现场，供下一次 Agent 启动时清理。
+	if a.registry != nil {
+		if err := a.registry.Add(agentstate.Entry{
+			ShardID:   shardID,
+			RunID:     job.RunID,
+			PID:       h.PID(),
+			Port:      port,
+			StartedAt: entry.started,
+		}); err != nil {
+			log.Printf("[warn] record shard %s: %v", shardID, err)
+		}
+	}
+
 	// 后台等 k6 控制端口起来，之后 status 直接读标志位。
 	go func() {
 		if err := h.WaitReady(context.Background(), 60*time.Second); err != nil {
@@ -186,6 +224,7 @@ func (a *agent) jobStatus(w http.ResponseWriter, r *http.Request) {
 	e, ok := a.jobs[id]
 	a.mu.Unlock()
 	if !ok {
+		// 404 是「我这边没有这个任务」：可能是 Agent 重启过，控制面据此判分片丢失。
 		writeErr(w, http.StatusNotFound, "job not found")
 		return
 	}
@@ -214,6 +253,20 @@ func (a *agent) jobStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, st)
+}
+
+// listJobs 让运维能一眼看到这台机器上还挂着哪些分片（以及注册表里有没有没清干净的）。
+func (a *agent) listJobs(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	out := make([]map[string]any, 0, len(a.jobs))
+	for id, e := range a.jobs {
+		out = append(out, map[string]any{
+			"shardId": id, "runId": e.job.RunID, "port": e.port,
+			"state": e.state, "pid": e.handle.PID(), "startedAt": e.started,
+		})
+	}
+	a.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }
 
 func (a *agent) jobMetrics(w http.ResponseWriter, r *http.Request) {
@@ -272,6 +325,11 @@ func (a *agent) jobRemove(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	delete(a.jobs, id)
 	a.mu.Unlock()
+	if a.registry != nil {
+		if err := a.registry.Remove(id); err != nil {
+			log.Printf("[warn] forget shard %s: %v", id, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": id})
 }
 

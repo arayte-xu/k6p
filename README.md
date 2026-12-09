@@ -56,6 +56,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 历史趋势 | ✅ | 同场景最近若干次执行按 p95 排一条线，识别单次突变与缓慢爬升 |
 | 离线 HTML 报告 | ✅ | 单文件、零外链、内联 SVG 曲线，双击就看；CI 可当 artifact 存档 |
 | 崩溃恢复 | ✅ | 控制面被杀后残留的 k6 进程，重启时按落库的控制地址停掉，再把执行标 orphaned |
+| Agent 自愈 | ✅ | 压测机重启后按 `jobs.json` 收回上一轮的 k6；控制面发现分片 404 立即判失败，不再干等 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -330,6 +331,46 @@ k6p-server -db k6p.db
 已经自己退出的分片不算异常（`self_exited`），没有控制地址的老数据会标成「状态未知」——
 两种情况都只影响文案，不影响流程。
 
+## 压测机被杀了怎么办
+
+控制面有恢复，压测机（`k6p-agent`）这边原本没有：任务表只在内存里，Agent 一重启就空了，
+但它拉起的 k6 还在按原计划打流量；同时控制面去问分片状态只能拿到 404，会一直等到 6 小时的
+轮询上限，整次执行就那么挂着。
+
+现在两头都补上了。
+
+**Agent 侧**：每拉起一个分片，就把 `分片 → pid / 控制端口` 写进工作目录的 `jobs.json`
+（整份 JSON 原子写：先写 `.tmp` 再 rename）。重启时在对外服务之前，先把上一轮的残骸收掉：
+
+```bash
+k6p-agent -work k6p-shards -server http://k6p.internal:8080
+# level=WARN msg="recovered 2 leftover shard(s): stopped=2 gone=0"
+#   - shd_340b8d8b（端口 6565）已停止
+#   - shd_9dcce545（端口 6566）已停止
+```
+
+判活**看控制端口，不看 PID**：PID 会被系统复用，拿它去杀进程有可能杀掉一个不相干的程序；
+端口是 k6 自己绑的，能连上并回 `/v1/status` 就说明那个进程确实还是我们起的那个 k6。
+
+**控制面侧**：`RemoteHandle.poll` 收到 404 不再 `continue`，而是立刻把分片判为 `-1` 结束，
+并把原因一路带到报告页——`agent 127.0.0.1:19090 已不认识分片 shd_xxx（Agent 可能重启过），
+该分片结果不可得`。5xx 和连不上仍然是临时故障，继续重试。
+
+实测（2 分片、4 VU、120s，压测机中途 `kill -9` 再拉起）：
+
+```
+k6 仍在: 46036,47224          # Agent 死了，进程没死
+recovered 2 leftover shard(s): stopped=2 gone=0
+1.3s  status=failed           # 控制面从重启到判定失败
+```
+
+顺带修的两个「说不清」的问题：分片失败原因以前只落 k6 的 stderr，而 Agent 重启、连不上这类
+情况 k6 根本没机会写 stderr，报告上就是一片空白；现在优先落编排层拿到的错误。执行级错误也不再
+只写「no shard produced a summary」，会带上第一个分片的真实原因。
+
+还有一处更隐蔽的误导：一个请求都没打出去时，`0 < 1000` 恒真，阈值复算会显示「全部通过」。
+没有样本现在标「无数据」，不算通过——没测过和测过没达标是两件事。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -373,11 +414,12 @@ GET    /api/v1/ai/status
 POST   /api/v1/ai/spec              自然语言生成 TestSpec
 POST   /api/v1/runs/{id}/analyze    AI 解读
 POST   /agent/v1/heartbeat          Agent 心跳
+GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片（排障用）
 ```
 
 ## 文档
 
-- [设计方案（完整，24 章）](docs/k6-platform-design.md)
+- [设计方案（完整，25 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -388,7 +430,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - **P3** Spec 模式的 mock 干跑、场景模板库
 - ~~**P4** soak 判据、自动熔断~~ 已完成（见上文「自动熔断与长稳判据」）
-- ~~**P5** 崩溃恢复~~ 已完成（见上文「控制面被杀了怎么办」）；跨机器接管仍缺
+- ~~**P5** 崩溃恢复~~ 已完成（见上文「控制面被杀了怎么办」「压测机被杀了怎么办」）；跨机器接管仍缺
 
 ## 贡献
 

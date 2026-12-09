@@ -128,6 +128,10 @@ td.num{text-align:right;font-variant-numeric:tabular-nums}
 			if !t.Passed {
 				mark = `<span class="tag fail">未通过</span>`
 			}
+			// 没有样本时说「未通过」也不准确：根本没测，不是没达标。
+			if strings.HasPrefix(t.Note, "no data") {
+				mark = `<span class="tag">无数据</span>`
+			}
 			b.WriteString(fmt.Sprintf(`<tr><td class="mono">%s</td><td>%s</td><td class="num">%s %.2f</td><td class="num">%.2f</td><td>%s</td></tr>`,
 				esc(t.Metric), esc(t.Stat), esc(t.Op), t.Value, t.Actual, mark))
 		}

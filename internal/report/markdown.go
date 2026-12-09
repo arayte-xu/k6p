@@ -55,6 +55,9 @@ func Markdown(r *Report, cmp *Comparison) string {
 			if !t.Passed {
 				mark = "**未通过**"
 			}
+			if strings.HasPrefix(t.Note, "no data") {
+				mark = "无数据"
+			}
 			fmt.Fprintf(&b, "| %s.%s | %.2f | %s %.2f | %s |\n", t.Metric, t.Stat, t.Actual, t.Op, t.Value, mark)
 		}
 		b.WriteString("\n")

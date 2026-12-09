@@ -597,6 +597,10 @@ async function renderRunDetail(id) {
         <button class="btn danger" id="stop">停止</button>
       </div>
     </div>
+    ${data.run.Error ? `<div class="card" style="margin-bottom:16px;border-color:#5a2a2a">
+      <h3>为什么是这个状态</h3>
+      <div class="mono" style="font-size:12px;color:#ff9c9c;white-space:pre-wrap">${esc(data.run.Error)}</div>
+    </div>` : ''}
 
     <div class="grid cols-4" style="margin-bottom:16px">
       <div class="card"><h3>RPS</h3><div class="kpi" id="kpi-rps">-</div></div>
@@ -671,7 +675,9 @@ function renderShards(shards) {
       <td class="mono" style="font-size:12px">${esc(s.Target || s.Segment || '-')}</td>
       <td>${statusTag(s.Status)}</td>
       <td class="num">${s.ExitCode}</td>
-    </tr>`).join('') || `<tr><td colspan="4" class="muted">无分片</td></tr>`;
+    </tr>${s.Error ? `
+    <tr><td colspan="4" class="mono" style="font-size:12px;color:#ff9c9c;padding-top:0">${esc(s.Error)}</td></tr>` : ''}`).join('')
+    || `<tr><td colspan="4" class="muted">无分片</td></tr>`;
 }
 
 function renderEvents(insights) {
@@ -1063,7 +1069,9 @@ function renderReport(box, rep, cmp) {
                 <td>${esc(t.stat)}</td>
                 <td class="num">${esc(t.op)} ${fmt(t.value, 2)}</td>
                 <td class="num">${fmt(t.actual, 2)}</td>
-                <td>${t.passed ? '<span class="tag pass">通过</span>' : '<span class="tag fail">未通过</span>'}</td>
+                <td>${(t.note || '').indexOf('no data') === 0
+                     ? '<span class="tag">无数据</span>'
+                     : (t.passed ? '<span class="tag pass">通过</span>' : '<span class="tag fail">未通过</span>')}</td>
               </tr>`).join('') || `<tr><td colspan="5" class="muted">没有配置阈值</td></tr>`}
           </tbody>
         </table>

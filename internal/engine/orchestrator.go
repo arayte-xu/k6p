@@ -617,7 +617,13 @@ func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []sto
 				s.Status = "threshold_failed"
 			default:
 				s.Status = "failed"
-				s.Error = truncate(r.Stderr, 500)
+				// 优先用编排层拿到的错误：Agent 重启、连不上、进程起不来这类情况
+				// k6 根本没机会写 stderr，只落 stderr 会留下一片空白，看的人无从下手。
+				if r.Err != nil {
+					s.Error = truncate(r.Err.Error(), 500)
+				} else {
+					s.Error = truncate(r.Stderr, 500)
+				}
 			}
 			s.SummaryJSON = string(r.Summary)
 			_ = o.store.UpdateShard(ctx, s)
@@ -676,7 +682,16 @@ func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []sto
 			o.fireFinish(ctx, run.ID)
 			return
 		}
-		o.finishWithError(ctx, run, "no shard produced a summary")
+		msg := "no shard produced a summary"
+		// 一个摘要都没拿到时，把第一个分片的真实原因带到执行级错误上：
+		// 只写「没有摘要」等于什么都没说，用户得自己去翻分片才知道发生了什么。
+		for _, s := range shards {
+			if s.Status == "failed" && s.Error != "" {
+				msg += ": " + s.Error
+				break
+			}
+		}
+		o.finishWithError(ctx, run, msg)
 		return
 	}
 

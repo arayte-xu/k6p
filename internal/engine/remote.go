@@ -226,6 +226,19 @@ func (h *RemoteHandle) poll() {
 		st, err := h.status(ctx)
 		cancel()
 		if err != nil {
+			// 404 表示 Agent 那边没有这个任务了（多半是 Agent 重启、内存里的 job 表丢了）。
+			// 这种情况不能 continue 等下去：分片永远不会再回话，只能立即判失败，
+			// 否则整次执行要挂到 poll 的 6 小时上限。
+			var he *httpStatusError
+			if errors.As(err, &he) && he.Code == http.StatusNotFound {
+				h.finish(&Result{
+					ExitCode:  -1,
+					StartedAt: h.started,
+					EndedAt:   time.Now(),
+					Err:       fmt.Errorf("agent %s 已不认识分片 %s（Agent 可能重启过），该分片结果不可得", h.agent.ID, h.jobID),
+				})
+				return
+			}
 			continue
 		}
 		if !st.Done {
@@ -308,7 +321,19 @@ func (h *RemoteHandle) call(ctx context.Context, method, suffix string, body []b
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("agent %s: %d %s", h.agent.ID, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, &httpStatusError{Code: resp.StatusCode, Agent: h.agent.ID, Body: strings.TrimSpace(string(raw))}
 	}
 	return raw, nil
+}
+
+// httpStatusError 保留状态码：调用方要区分「Agent 说没有这个任务」（404，永久性）
+// 和「这次没连上」（临时性），两者的处理完全不同。
+type httpStatusError struct {
+	Code  int
+	Agent string
+	Body  string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("agent %s: %d %s", e.Agent, e.Code, e.Body)
 }

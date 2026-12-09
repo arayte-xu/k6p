@@ -488,6 +488,16 @@ func EvaluateThresholds(list []model.Threshold, agg *Aggregate) []ThresholdResul
 			})
 			continue
 		}
+		// 一个请求都没有时，实际值必然是 0：「0 < 1000」会算成通过，
+		// 于是整次压根没跑起来的压测在报告里显示「阈值全过」——比报错更误导人。
+		// 没有样本就等于没验过，标成未通过并注明无数据。
+		if stat.Requests == 0 {
+			out = append(out, ThresholdResult{
+				Metric: t.Metric, Selector: t.Selector, Stat: t.Stat, Op: t.Op, Value: t.Value,
+				Passed: false, Note: "no data",
+			})
+			continue
+		}
 		out = append(out, ThresholdResult{
 			Metric: t.Metric, Selector: t.Selector, Stat: t.Stat, Op: t.Op, Value: t.Value,
 			Actual: actual, Passed: compare(actual, t.Op, t.Value), Note: note,

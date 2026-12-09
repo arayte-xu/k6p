@@ -432,14 +432,17 @@ jobs:
             sleep 0.5
           done
 
+          # /api/v1/scenarios 收的是 {name, spec}，不是裸 spec。
           jq -n '{version:1,name:"放置八VU",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
                   load:{model:"constant-vus",vus:8,duration:"5s"},
                   flow:[{id:"root",method:"GET",path:"/",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
-                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-scn.json
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-spec.json
+          jq -n --slurpfile s /tmp/place-spec.json '{name:"放置八VU", spec:$s[0]}' > /tmp/place-scn.json
           jq -n '{version:1,name:"放置两VU",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
                   load:{model:"constant-vus",vus:2,duration:"5s"},
                   flow:[{id:"root",method:"GET",path:"/",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
-                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-scn-small.json
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-spec-small.json
+          jq -n --slurpfile s /tmp/place-spec-small.json '{name:"放置两VU", spec:$s[0]}' > /tmp/place-scn-small.json
 
           curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/place-scn.json \
                http://127.0.0.1:18104/api/v1/scenarios > /tmp/place-scn.out || {

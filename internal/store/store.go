@@ -118,7 +118,11 @@ CREATE TABLE IF NOT EXISTS test_run_shard (
     summary_json  TEXT NOT NULL DEFAULT '',
     error         TEXT NOT NULL DEFAULT '',
     started_at    TEXT NOT NULL DEFAULT '',
-    ended_at      TEXT NOT NULL DEFAULT ''
+    ended_at      TEXT NOT NULL DEFAULT '',
+    -- pid / control_addr 只为崩溃恢复服务：控制面被 kill 后 k6 子进程还活着，
+    -- 重启时靠这两个字段把残留进程找回来并停掉，否则它会继续打目标直到自身超时。
+    pid           INTEGER NOT NULL DEFAULT 0,
+    control_addr  TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_shard_run ON test_run_shard(run_id, seq);
 
@@ -176,7 +180,55 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("store: migrate: %w", err)
 	}
+	// CREATE TABLE IF NOT EXISTS 只能覆盖新库；老库新增的列要单独补。
+	// 按「缺什么补什么」做，重复启动是幂等的。
+	added := map[string][]string{
+		"test_run_shard": {
+			`pid INTEGER NOT NULL DEFAULT 0`,
+			`control_addr TEXT NOT NULL DEFAULT ''`,
+		},
+	}
+	for table, cols := range added {
+		have, err := s.columns(ctx, table)
+		if err != nil {
+			return err
+		}
+		for _, col := range cols {
+			name := strings.Fields(col)[0]
+			if have[name] {
+				continue
+			}
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+col); err != nil {
+				return fmt.Errorf("store: add column %s.%s: %w", table, name, err)
+			}
+		}
+	}
 	return nil
+}
+
+// columns 返回某张表已有的列名。
+func (s *Store) columns(ctx context.Context, table string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, fmt.Errorf("store: table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	out := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid       int
+			name, typ string
+			notnull   int
+			dflt      any
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
 }
 
 // ---------------------------------------------------------------- helpers

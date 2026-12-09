@@ -258,7 +258,7 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 
 // ---------------------------------------------------------------- shard
 
-const shardCols = `id, run_id, seq, agent_id, segment, target, status, exit_code, summary_json, error, started_at, ended_at`
+const shardCols = `id, run_id, seq, agent_id, segment, target, status, exit_code, summary_json, error, started_at, ended_at, pid, control_addr`
 
 // CreateShards 批量写入分片计划。
 func (s *Store) CreateShards(ctx context.Context, shards []Shard) error {
@@ -271,7 +271,7 @@ func (s *Store) CreateShards(ctx context.Context, shards []Shard) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO test_run_shard (`+shardCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO test_run_shard (`+shardCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -285,7 +285,8 @@ func (s *Store) CreateShards(ctx context.Context, shards []Shard) error {
 			sh.Status = "pending"
 		}
 		if _, err := stmt.ExecContext(ctx, sh.ID, sh.RunID, sh.Seq, sh.AgentID, sh.Segment, sh.Target,
-			sh.Status, sh.ExitCode, sh.SummaryJSON, sh.Error, timeStringPtr(sh.StartedAt), timeStringPtr(sh.EndedAt)); err != nil {
+			sh.Status, sh.ExitCode, sh.SummaryJSON, sh.Error, timeStringPtr(sh.StartedAt), timeStringPtr(sh.EndedAt),
+			sh.PID, sh.ControlAddr); err != nil {
 			return err
 		}
 	}
@@ -308,7 +309,8 @@ func (s *Store) ListShards(ctx context.Context, runID string) ([]Shard, error) {
 			started, ended string
 		)
 		if err := rows.Scan(&sh.ID, &sh.RunID, &sh.Seq, &sh.AgentID, &sh.Segment, &sh.Target,
-			&sh.Status, &sh.ExitCode, &sh.SummaryJSON, &sh.Error, &started, &ended); err != nil {
+			&sh.Status, &sh.ExitCode, &sh.SummaryJSON, &sh.Error, &started, &ended,
+			&sh.PID, &sh.ControlAddr); err != nil {
 			return nil, err
 		}
 		sh.StartedAt = parseTime(started)
@@ -321,8 +323,10 @@ func (s *Store) ListShards(ctx context.Context, runID string) ([]Shard, error) {
 // UpdateShard 更新分片结果。
 func (s *Store) UpdateShard(ctx context.Context, sh *Shard) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE test_run_shard SET agent_id=?, status=?, exit_code=?, summary_json=?, error=?, started_at=?, ended_at=? WHERE id=?`,
-		sh.AgentID, sh.Status, sh.ExitCode, sh.SummaryJSON, sh.Error, timeStringPtr(sh.StartedAt), timeStringPtr(sh.EndedAt), sh.ID)
+		`UPDATE test_run_shard SET agent_id=?, status=?, exit_code=?, summary_json=?, error=?, started_at=?, ended_at=?,
+		   pid=?, control_addr=? WHERE id=?`,
+		sh.AgentID, sh.Status, sh.ExitCode, sh.SummaryJSON, sh.Error, timeStringPtr(sh.StartedAt), timeStringPtr(sh.EndedAt),
+		sh.PID, sh.ControlAddr, sh.ID)
 	if err != nil {
 		return fmt.Errorf("store: update shard: %w", err)
 	}

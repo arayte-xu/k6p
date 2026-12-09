@@ -87,6 +87,10 @@ type Shard struct {
 	Error       string
 	StartedAt   *time.Time
 	EndedAt     *time.Time
+	// PID 与 ControlAddr 是崩溃恢复用的现场：控制面进程被杀时 k6 子进程不会跟着退，
+	// 重启后要靠这两项把残留进程找回来停掉。
+	PID         int
+	ControlAddr string
 }
 
 // Agent 是压测机上的守护进程。
@@ -130,6 +134,8 @@ const (
 	InsightConfig        = "config"
 	// InsightAbort 是自动熔断留下的记录：为什么中途停了，比停在哪个请求上更有价值。
 	InsightAbort = "auto_abort"
+	// InsightRecovered 是控制面重启后对残留执行的追认，severity=warn。
+	InsightRecovered = "recovered"
 )
 
 // Audit 是一条审计记录。

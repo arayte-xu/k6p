@@ -52,15 +52,22 @@ func (r *Runner) Start(ctx context.Context, job Job) (*Handle, error) {
 	if r.K6Path == "" {
 		return nil, fmt.Errorf("engine: k6 path is empty")
 	}
-	if err := os.MkdirAll(job.Dir, 0o755); err != nil {
+	// 工作目录必须是绝对路径：k6 用 cmd.Dir 当基准解析脚本参数，
+	// 若这里传相对路径（默认 -work runs 就是），k6 会把 "runs/run_x/shard-00/script.js"
+	// 再拼到同一个基准上，得到 runs/run_x/shard-00/runs/run_x/shard-00/script.js 而启动失败。
+	dir, err := filepath.Abs(job.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("engine: resolve work dir: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("engine: create work dir: %w", err)
 	}
 
-	scriptPath := filepath.Join(job.Dir, "script.js")
+	scriptPath := filepath.Join(dir, "script.js")
 	if err := os.WriteFile(scriptPath, []byte(job.Script), 0o644); err != nil {
 		return nil, fmt.Errorf("engine: write script: %w", err)
 	}
-	summaryPath := filepath.Join(job.Dir, "summary.json")
+	summaryPath := filepath.Join(dir, "summary.json")
 
 	port := job.Port
 	if port == 0 {
@@ -84,7 +91,7 @@ func (r *Runner) Start(ctx context.Context, job Job) (*Handle, error) {
 	args = append(args, scriptPath)
 
 	cmd := exec.Command(r.K6Path, args...)
-	cmd.Dir = job.Dir
+	cmd.Dir = dir
 
 	env := os.Environ()
 	env = append(env,
@@ -141,6 +148,9 @@ type Handle struct {
 
 // PID 返回 k6 进程号。
 func (h *Handle) PID() int { return h.pid }
+
+// ControlAddr 返回 k6 的 HTTP 控制地址，如 http://127.0.0.1:6565。
+func (h *Handle) ControlAddr() string { return h.baseURL() }
 
 // Paused 表示该分片是否处于待发状态。
 func (h *Handle) Paused() bool { return h.job.Paused }

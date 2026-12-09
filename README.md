@@ -55,6 +55,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 拐点检测 | ✅ | 同一条时间线上找突变时刻，渐变（线性爬升）不报，拐点标在压力曲线上 |
 | 历史趋势 | ✅ | 同场景最近若干次执行按 p95 排一条线，识别单次突变与缓慢爬升 |
 | 离线 HTML 报告 | ✅ | 单文件、零外链、内联 SVG 曲线，双击就看；CI 可当 artifact 存档 |
+| 崩溃恢复 | ✅ | 控制面被杀后残留的 k6 进程，重启时按落库的控制地址停掉，再把执行标 orphaned |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -304,6 +305,31 @@ k6p run -f spec.json -html report.html
 放一起无论怎么归一化都会互相压住。两条带各自铺满自身量程、共用横轴，看的是
 「同一时刻两件事怎么变」，不是绝对值对比。拐点用竖线标在图上。
 
+## 控制面被杀了怎么办
+
+k6p-server 被 `kill -9`、OOM 或整机重启时，它拉起的 k6 子进程**不会跟着退**。
+这些进程会继续按原计划打压力目标，可能还要跑几十分钟，平台上却什么都看不见。
+
+所以启动时会先做一件事：把上一轮的残骸收掉。
+
+1. 扫出所有非终态执行，读每个分片落库的 `pid` / `control_addr`；
+2. 还活着的就地停掉——本机走 k6 控制接口 `PATCH /v1/status`，远程走 Agent 的 `/stop`；
+3. 再把执行标成 `orphaned`，写明「N 个分片中有 M 个残留进程已停止」，数据只覆盖崩溃前那一段。
+
+```bash
+# 正常 kill 会走优雅停机（先停分片再退），这条路径不涉及恢复
+# 这里演示的是硬崩：控制面直接消失
+taskkill /F /IM k6p-server.exe
+k6p-server -db k6p.db
+# level=WARN msg="recovered interrupted run" scenario=崩溃恢复验证 was=running shards=2 stopped=2 self_exited=0
+```
+
+**不做「接管继续跑」**。控制面重启后，T0 时刻、滑动窗口、熔断计数器这些内存状态全丢了，
+拿残缺状态去判熔断比直接作废更危险。所以恢复的语义是「止血 + 说清楚」，不是「无缝续跑」。
+
+已经自己退出的分片不算异常（`self_exited`），没有控制地址的老数据会标成「状态未知」——
+两种情况都只影响文案，不影响流程。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -351,7 +377,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## 文档
 
-- [设计方案（完整，23 章）](docs/k6-platform-design.md)
+- [设计方案（完整，24 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -362,6 +388,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - **P3** Spec 模式的 mock 干跑、场景模板库
 - ~~**P4** soak 判据、自动熔断~~ 已完成（见上文「自动熔断与长稳判据」）
+- ~~**P5** 崩溃恢复~~ 已完成（见上文「控制面被杀了怎么办」）；跨机器接管仍缺
 
 ## 贡献
 

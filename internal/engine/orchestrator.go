@@ -296,6 +296,10 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 		}
 		shards[i].AgentID = agentID
 		shards[i].Status = "starting"
+		// 现场落库：控制面要是下一秒被 kill，重启时只能靠这两项找回残留的 k6。
+		// 放在 unpause 之前写，覆盖「正在压测时崩溃」这个最要紧的窗口。
+		shards[i].PID = h.PID()
+		shards[i].ControlAddr = h.ControlAddr()
 		now := time.Now().UTC()
 		shards[i].StartedAt = &now
 		_ = o.store.UpdateShard(ctx, &shards[i])
@@ -313,11 +317,11 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 
 	// 5. 就绪屏障：所有分片加载完脚本才允许开跑。
 	o.setStatus(ctx, run.ID, store.RunSyncing, "")
-	if !o.waitAllReady(ctx, handles) {
+	if ok, why := o.waitAllReady(ctx, handles); !ok {
 		for _, h := range handles {
 			h.Stop(false)
 		}
-		o.finishWithError(ctx, run, "sync failed: not all shards became ready")
+		o.finishWithError(ctx, run, "sync failed: "+why)
 		return
 	}
 
@@ -338,11 +342,15 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	o.collect(ctx, run, shards, results, startFails, abortReason)
 }
 
-func (o *Orchestrator) waitAllReady(ctx context.Context, handles []ShardHandle) bool {
+// waitAllReady 等所有分片就绪。失败时把第一个错误原文带回去——k6 的
+// stderr 是排查启动失败的唯一线索，只回一句「not all shards became ready」
+// 等于让人去猜。
+func (o *Orchestrator) waitAllReady(ctx context.Context, handles []ShardHandle) (bool, string) {
 	var (
 		wg    sync.WaitGroup
 		mu    sync.Mutex
 		fails int
+		first string
 	)
 	for _, h := range handles {
 		wg.Add(1)
@@ -351,12 +359,15 @@ func (o *Orchestrator) waitAllReady(ctx context.Context, handles []ShardHandle) 
 			if err := h.WaitReady(ctx, 45*time.Second); err != nil {
 				mu.Lock()
 				fails++
+				if first == "" {
+					first = err.Error()
+				}
 				mu.Unlock()
 			}
 		}(h)
 	}
 	wg.Wait()
-	return fails == 0
+	return fails == 0, first
 }
 
 // unpauseTogether 让所有分片在同一时刻开始施压，误差控制在毫秒级。

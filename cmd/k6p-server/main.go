@@ -17,6 +17,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/api"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/notify"
+	"github.com/arayte-xu/k6p/internal/recover"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 )
@@ -64,12 +65,16 @@ func main() {
 
 	ctx := context.Background()
 
-	// 控制面重启后，上一轮还在 running 的执行已经没有进程在跑了，标成孤儿，
-	// 避免 UI 上永远显示「运行中」。
-	if actives, err := st.ListActiveRuns(ctx); err == nil {
-		for _, r := range actives {
-			_ = st.SetRunStatus(ctx, r.ID, store.RunOrphaned, "control plane restarted")
-			log.Warn("marked orphaned run", "run", r.ID, "was", string(r.Status))
+	// 控制面重启后，上一轮的执行已经没有编排器在管了。两件事按顺序做：
+	// 先停掉还在打目标的 k6 残留进程（否则它会继续压到自身超时），再标孤儿。
+	// 不做「接管继续跑」：T0 时刻、熔断窗口这些内存状态都没了，硬接管比中断更危险。
+	if recovered, err := recover.Run(ctx, st, recover.Options{}); err != nil {
+		log.Warn("crash recovery failed", "err", err)
+	} else {
+		for _, r := range recovered {
+			log.Warn("recovered interrupted run",
+				"run", r.RunID, "scenario", r.Scenario, "was", r.WasStatus,
+				"shards", r.Shards, "stopped", r.Stopped, "self_exited", r.Unreachable)
 		}
 	}
 

@@ -12,6 +12,9 @@ import (
 type ShardHandle interface {
 	// PID 返回 k6 进程号，远程分片返回 Agent 上报的进程号。
 	PID() int
+	// ControlAddr 返回可以停掉这个分片的控制地址，落库供崩溃恢复使用：
+	// 本地是 k6 的 HTTP 控制端口，远程是 Agent 上该分片的作业地址。
+	ControlAddr() string
 	// WaitReady 等 k6 控制端口可用（脚本已加载完）。
 	WaitReady(ctx context.Context, timeout time.Duration) error
 	// Unpause 解除暂停，开始施压。

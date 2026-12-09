@@ -94,7 +94,7 @@ function statusTag(s) {
   const map = {
     pass: 'pass', fail: 'fail', doubtful: 'doubtful',
     completed: 'pass', running: '', queued: '', pending: '',
-    failed: 'fail', aborted: 'doubtful', sync_failed: 'fail',
+    failed: 'fail', aborted: 'doubtful', sync_failed: 'fail', orphaned: 'doubtful',
   };
   return `<span class="tag ${map[s] || ''}">${esc(s || '-')}</span>`;
 }
@@ -1021,6 +1021,10 @@ function renderReport(box, rep, cmp) {
           </div>
           ${rep.status === 'aborted' ? `<div class="muted" style="margin-top:6px;font-size:13px">
             ⚠ 本次执行被平台自动熔断，指标只覆盖停止前的部分。${esc((rep.insights || []).find(i => i.Type === 'auto_abort')?.Detail || '')}
+          </div>` : ''}
+          ${rep.status === 'orphaned' ? `<div class="muted" style="margin-top:6px;font-size:13px">
+            ⚠ 平台重启时这次执行还没结束，已停掉残留的压测进程。指标只覆盖中断前的部分，不能当作完整结论。
+            ${esc((rep.insights || []).find(i => i.Type === 'recovered')?.Detail || '')}
           </div>` : ''}
         </div>
         <div class="muted" style="font-size:12px;text-align:right">

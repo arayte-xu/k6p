@@ -124,6 +124,11 @@ func (h *RemoteHandle) PID() int {
 	return st.PID
 }
 
+// ControlAddr 返回 Agent 上该分片作业的地址，恢复时对它 POST /stop 即可。
+func (h *RemoteHandle) ControlAddr() string {
+	return strings.TrimRight(h.agent.URL, "/") + "/v1/jobs/" + h.jobID
+}
+
 // WaitReady 轮询 Agent，直到脚本加载完成。
 func (h *RemoteHandle) WaitReady(ctx context.Context, timeout time.Duration) error {
 	if timeout <= 0 {

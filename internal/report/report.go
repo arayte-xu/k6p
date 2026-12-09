@@ -22,11 +22,14 @@ type StepSummary struct {
 
 // Report 是一次执行的完整结论。
 type Report struct {
-	RunID      string                    `json:"runId"`
-	ScenarioID string                    `json:"scenarioId"`
-	Scenario   string                    `json:"scenario"`
-	Mode       string                    `json:"mode"`
-	Status     string                    `json:"status"`
+	RunID      string `json:"runId"`
+	ScenarioID string `json:"scenarioId"`
+	Scenario   string `json:"scenario"`
+	Mode       string `json:"mode"`
+	Status     string `json:"status"`
+	// Error 是执行级失败原因（密钥没配、全部分片起不来、Agent 丢了分片…）。
+	// 没有它，报告只能说「失败了」，说不清为什么——这是 CLI 用户最常问的一句。
+	Error      string                    `json:"error,omitempty"`
 	Conclusion string                    `json:"conclusion"`
 	Headline   string                    `json:"headline"`
 	StartedAt  *time.Time                `json:"startedAt,omitempty"`
@@ -81,6 +84,7 @@ func Build(run *store.Run, shards []store.Shard, insights []store.Insight) *Repo
 		Scenario:    run.ScenarioName,
 		Mode:        run.Mode,
 		Status:      string(run.Status),
+		Error:       run.Error,
 		Conclusion:  conclusion,
 		StartedAt:   run.StartedAt,
 		EndedAt:     run.EndedAt,
@@ -122,6 +126,10 @@ func headline(r *Report) string {
 		}
 		return "未达标"
 	default:
+		// 执行级失败优先：这时候说「部分分片未产出摘要」等于把原因咽回去了。
+		if r.Status == string(store.RunFailed) && r.Error != "" {
+			return "执行失败：" + trimWords(r.Error, 120)
+		}
 		if r.Aggregate != nil && r.Aggregate.Partial {
 			return "结论存疑：部分分片未产出摘要，数据不完整"
 		}
@@ -152,4 +160,14 @@ func fmtNum(v float64) string {
 		return strconv.FormatInt(int64(v), 10) + "ms"
 	}
 	return strconv.FormatFloat(v, 'f', 2, 64) + "ms"
+}
+
+// trimWords 截断长文案，用于 headline 这类一句话位置。超长时用省略号收尾，
+// 不硬切在字符中间（中文按 rune 切）。
+func trimWords(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }

@@ -60,6 +60,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 跑前预检 | ✅ | 编译 + 目标守卫 + 逐个接口真打一次 + 容量，几百毫秒回答「这次能不能跑」 |
 | 空跑（dryrun） | ✅ | 对内置假目标跑几次迭代，拿 k6 自己的解析器验脚本：表达式错、变量取空、步骤没走到一次全暴露 |
 | 场景模板库 | ✅ | 六个内置模板（登录下单 / CRUD / 阶梯 / 长稳 / 尖峰 / 静态站），都过了校验、编译与空跑 |
+| 密钥库 | ✅ | spec 只写 `secretRef`，密钥在控制面解析后注入 k6；解析不到就拒绝发起，不带着空密钥打 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -147,6 +148,7 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_PROD_HOSTS` | 生产域名清单，逗号分隔，支持 `*.corp.example.com` 通配 |
 | `K6P_WEBHOOK_URL` / `K6P_WEBHOOK_FORMAT` | 执行结束通知，格式 `feishu` / `dingtalk` / `wecom` / 留空为 `{"text":...}` |
 | `K6P_PUBLIC_URL` | 通知里的详情链接前缀，例如 `https://k6p.internal` |
+| `K6P_SECRET_<名字>` / `K6P_SECRETS_FILE` | 签名密钥：前者一个变量一把，后者指向 `{"名字": "值"}` 的 JSON 文件 |
 
 生产准入的判定顺序是**目标 → 清单 → 声明 → 审批**：目标 host 命中清单但 spec 里没有
 `"allowProdTest": true`，直接 403；声明了但 `approvedBy` 与 `ticket` 缺一个，仍然 403；
@@ -465,6 +467,42 @@ preAllocatedVUs、写了 GET 却漏掉前面登录的 token 提取。这些错�
 并且对着假目标真的空跑一遍，任何一个模板写错都会让 CI 红。模板不是「示例代码」，是能直接发起的东西。
 
 接口是只读的：`GET /api/v1/templates` 列表，`GET /api/v1/templates/{id}` 拿完整 spec。
+## 密钥放在哪：secretRef 与控制面解析
+
+签名类接口（HMAC 头、时间戳 + nonce）最容易踩的坑不是算法，是**密钥怎么过去**：
+写进 spec 就等于写进了 Git、写进了每次导出的报告、写进了审计表。
+
+k6p 的做法是 spec 里只有名字：
+
+```json
+"signer": {
+  "algo": "hmac-sha256",
+  "secretRef": "shop-hmac",
+  "template": "appId=perf&ts=${ts}&nonce=${nonce}&body=${rawBody}",
+  "headers": { "X-Timestamp": "${ts}", "X-Nonce": "${nonce}", "X-Sign": "${sign}" }
+}
+```
+
+`${ts}` / `${nonce}` 由脚本每轮生成，`${sign}` 是算出来的 HMAC；**密钥本身来自控制面**：
+
+```bash
+export K6P_SECRET_SHOP_HMAC='...'      # 名字大写、非字母数字转下划线
+# 或
+export K6P_SECRETS_FILE=/etc/k6p/secrets.json   # {"shop-hmac": "..."}
+# 或直接指向已有变量（接 K8s Secret / Vault 注入）
+"secretRef": "env:MY_SIGN_KEY"
+```
+
+三条规矩：
+
+1. **解析不到就不发起。** 带着空密钥跑，服务端会回一片 401，报告上看起来是「系统不稳定」——
+   这种误判比直接报错贵得多。所以密钥在拉起第一个分片之前解析，失败就把所有分片标 failed
+   并写明原因，CLI 直接打印「原因: 签名密钥不可用：找不到密钥 …」。
+2. **预检也会查。** `k6p preflight` 多一项 `signer.secret`，缺密钥时判定「不能跑」，不再去探接口。
+3. **空跑不受影响。** `k6p dryrun` 用固定占位密钥，只验证脚本能不能走通，不验证签名对不对。
+
+密钥只在控制面解析、只注入给 k6 进程的环境变量，不落库、不进日志、不进 spec；
+`k6p validate` 会拦住「写了 signer 却没写 secretRef」这种必然跑错的配置。
 
 ## 没有 k6 时怎么验证链路
 
@@ -518,7 +556,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，28 章）](docs/k6-platform-design.md)
+- [设计方案（完整，29 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

@@ -92,6 +92,13 @@ func Run(ctx context.Context, spec *model.Spec, opt Options) (*Result, error) {
 	probe.Observe = nil
 	probe.Abort = nil
 
+	// 带签名的场景需要一个密钥才能把脚本跑起来。试跑只验证「脚本能不能走通」，
+	// 用固定占位值即可——它不会打到任何真实服务，签名对不对不是这里要回答的问题。
+	var signEnv map[string]string
+	if probe.Signer != nil && probe.Signer.Algo != "md5-concat" {
+		signEnv = map[string]string{"SIGN_SECRET": "dry-run-secret"}
+	}
+
 	script, err := compiler.Compile(&probe)
 	if err != nil {
 		return nil, fmt.Errorf("dryrun: compile: %w", err)
@@ -118,6 +125,7 @@ func Run(ctx context.Context, spec *model.Spec, opt Options) (*Result, error) {
 		ShardID: "dryrun",
 		Script:  script,
 		BaseURL: srv.URL,
+		Env:     signEnv,
 		Dir:     dir,
 		Port:    port,
 	})

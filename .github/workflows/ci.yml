@@ -67,6 +67,25 @@ jobs:
           test "$(jq -r .ok /tmp/dryrun.json)" = "true"
           test "$(jq -r '.steps[] | select(.hits > 0) | .id' /tmp/dryrun.json)" = "root"
 
+      - name: 缺签名密钥时预检应拦下，配好之后应放行
+        run: |
+          jq -n '{version:1,name:"签名场景",
+                  target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
+                  load:{model:"shared-iterations",vus:1,iterations:1},
+                  signer:{algo:"hmac-sha256",secretRef:"shop-hmac",
+                          template:"ts=${ts}&nonce=${nonce}",
+                          headers:{"X-Sign":"${sign}"}},
+                  flow:[{id:"ping",method:"GET",path:"/"}]}' > /tmp/signed.json
+          jq . /tmp/signed.json
+          if ./bin/k6p preflight -f /tmp/signed.json > /tmp/sf.log 2>&1; then
+            echo "缺密钥时预检不该通过"; cat /tmp/sf.log; exit 1
+          fi
+          grep -q "signer.secret" /tmp/sf.log
+          K6P_SECRET_SHOP_HMAC=ci-secret ./bin/k6p preflight -f /tmp/signed.json -json > /tmp/sf2.json
+          test "$(jq -r '.checks[] | select(.name == "signer.secret") | .level' /tmp/sf2.json)" = "pass"
+          K6P_SECRET_SHOP_HMAC=ci-secret ./bin/k6p dryrun -f /tmp/signed.json -json > /tmp/sf3.json
+          test "$(jq -r .ok /tmp/sf3.json)" = "true"
+
       - name: 跑一次压测，结论应为达标
         run: |
           ./bin/k6p run -f docs/examples/local-smoke.json -shards 2 --timeout 5m -html /tmp/report.html

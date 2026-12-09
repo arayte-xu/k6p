@@ -1821,3 +1821,106 @@ k6p dryrun -f bad2-spec.json      # checks 里写 "r.status ==="
 45. **模板是会被抄的代码，不是文档。** 模板里写 `Authorization: Bearer ${token}` 而漏掉
     `extract`，抄的人也会漏；模板里只断言 200，抄的人就只断言 200。所以模板的验收标准要按
     「能直接发起并得出可信结论」来定，而不是「看起来像那么回事」。
+
+## 29. 密钥库：secretRef 与控制面解析
+
+### 29.1 缺口：签名器一直在，密钥一直没来
+
+第 4 章就给 `model.Signer` 留了位置，编译器也早就会生成 `signRaw()`：
+
+```js
+return crypto.hmac('sha256', __ENV.SIGN_SECRET, raw, 'hex');
+```
+
+问题是 `SIGN_SECRET` **从来没有被注入过**。于是带签名的场景只有两种结局：要么 500（`crypto.hmac`
+拿到 undefined），要么在服务端看来签名全错、回一片 401。而报告上写的是「错误率 100%、p95 正常」——
+一个看起来像「服务挂了」、实际是「密钥没配」的结论。
+
+这是一类很贵的错：它不报错、不崩，只是让所有结论失真。所以这一章的主题不是「怎么加密」，
+而是**怎么让缺密钥变成一次明确的拒绝**。
+
+### 29.2 三层来源
+
+`internal/secrets` 解析一个 `secretRef`，顺序固定：
+
+| 顺序 | 来源 | 用法 |
+| --- | --- | --- |
+| 1 | `env:<NAME>` 前缀 | 直接读环境变量，接已有的注入链路（K8s Secret、Vault sidecar） |
+| 2 | `K6P_SECRET_<NAME>` | 名字大写、非字母数字转 `_`：`shop.hmac-prod` → `K6P_SECRET_SHOP_HMAC_PROD` |
+| 3 | `K6P_SECRETS_FILE` | 一个 `{"名字": "值"}` 的 JSON 文件，适合密钥多、不想污染环境变量的场景 |
+
+三层都找不到时，错误信息必须给出**两条具体的出路**和推导出来的变量名，而不是一句「secret not found」：
+
+```
+找不到密钥 "shop-hmac"：设置环境变量 K6P_SECRET_SHOP_HMAC，
+或用 K6P_SECRETS_FILE 指向一个 {"shop-hmac": "..."} 的 JSON 文件
+```
+
+### 29.3 三个必须拦住的位置
+
+| 位置 | 行为 | 为什么在这里 |
+| --- | --- | --- |
+| `compiler.Validate` | 有 signer 但没有 `secretRef` → 拒绝 | 这是纯静态的死配置，校验期就能发现，没必要等到运行 |
+| `preflight` | 新增 `signer.secret` 检查，缺密钥 `fail` 且**停止探测** | 预检的语义是「能不能开始」，密钥没有就不能开始 |
+| `orchestrator.execute` | 拉起分片**之前**解析，失败则所有分片标 `failed` + 写明原因 | 已经派出去的分片收不回来，宁可不派 |
+
+顺序上有一个共同原则：**越早失败越省事**。校验 < 预检 < 发起前 < 跑起来之后。
+
+### 29.4 密钥的边界
+
+- 不进 spec：spec 里只有 `secretRef`，导出的 Markdown / HTML / 审计表里都只是名字；
+- 不进数据库：`test_run` / `test_run_shard` 都不存 env，密钥只在内存里从解析走到 `exec.Cmd.Env`；
+- 不进日志：解析失败时只说「找不到」，不说「拿到了什么」；
+- 会给 Remote Agent：这是不可避免的——k6 在压测机上跑，密钥必须到那台机器。所以
+  **Agent 通道才是这条链路上真正的信任边界**，生产部署要给它上 TLS 和网络隔离，而不是指望 k6p 帮忙藏。
+
+### 29.5 顺带修掉的三处「说不清」
+
+做这一章时发现，即使密钥问题被抓住了，用户也看不出所以然：
+
+1. **报告没有执行级原因。** `report.Report` 只有 `Status`，没有 `Error`，CLI 只能说「failed」。
+   现在带上 `Error`，CLI 打印「原因: …」，headline 也改成 `执行失败：<原因>`——
+   `部分分片未产出摘要` 这种话在有明确原因时属于噪音。
+2. **分片停在 pending。** 解析失败发生在分片落库之后、拉起之前，界面上那一行会一直显示「排队中」，
+   像是排队等机器。现在逐个标 `failed` 并写入同一条原因。
+3. **阈值显示 0.00。** 没有样本时 `p95 < 500` 用 0 去比恒为通过，CLI 会印一个漂亮的
+   `[PASS] … (实际 0.00)`。现在按 `Note` 输出 `[无数据]`，和 Web / HTML / Markdown 保持一致。
+
+### 29.6 实测
+
+```bash
+# 缺密钥：发起前就拒，分片全部 failed，原因写清楚
+$ k6p run -f signed.json
+结论: 存疑 - 执行失败：签名密钥不可用：找不到密钥 "shop-hmac"：…
+状态: failed
+原因: 签名密钥不可用：找不到密钥 "shop-hmac"：…
+阈值:
+  [无数据] http_req_duration p95 < 500.00（no data）
+
+# 预检更早一步
+$ k6p preflight -f signed.json
+  fail   signer.secret   签名密钥不可用：找不到密钥 "shop-hmac"：…
+                          → 签名密钥只在控制面解析，不写进 spec；配好 K6P_SECRET_<名字> 或 K6P_SECRETS_FILE
+exit=1
+
+# 配好之后
+$ K6P_SECRET_SHOP_HMAC=... k6p preflight -f signed.json
+  pass   signer.secret   签名密钥可用（shop-hmac）
+  pass   probe GET /
+exit=0
+
+# 空跑用占位密钥，不依赖真实密钥
+$ k6p dryrun -f signed.json
+试跑 带签名的开放接口 · 通过（55ms，k6 退出码 0）
+```
+
+### 29.7 踩坑
+
+46. **「配置项存在」不等于「配置项生效」。** `model.Signer` 有字段、编译器有代码、文档有说明，
+    唯独没人注入那个环境变量，于是整条链路安静地错着。凡是「A 提供、B 消费」的配置，
+    都要有一条测试把两端接起来，否则它只是两份互不相干的代码。
+47. **缺失的密钥会伪装成不稳定的服务。** 空密钥 → 401 → 错误率 100%。如果平台不在发起前拦住，
+    运维会花几个小时排查下游，而真相是少了一个 export。**能在自己这一侧拦住的错，别让它变成对方的现象。**
+48. **执行级原因必须出现在用户第一眼看的地方。** 把 `run.Error` 只放进详情页的 JSON，
+    等于只有写脚本的人能看见。CLI 的第一行、报告的 headline、控制台的红卡，三处都要有——
+    同一件事说三遍不算冗余，这叫一致。

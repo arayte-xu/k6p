@@ -265,3 +265,27 @@ func TestThresholdGrouping(t *testing.T) {
 		t.Fatalf("unexpected thresholds: %s", got)
 	}
 }
+
+// 签名密钥只在运行时解析，但「名字都没写」是编译期就能发现的死配置。
+func TestValidateSignerNeedsSecretRef(t *testing.T) {
+	spec := &model.Spec{
+		Version: 1,
+		Name:    "签名场景",
+		Target:  model.Target{BaseURL: "https://api.example.com"},
+		Load:    model.Load{Model: "constant-vus", VUs: 1, Duration: "10s"},
+		Flow:    []model.Step{{ID: "a", Method: "POST", Path: "/pay"}},
+		Signer:  &model.Signer{Algo: "hmac-sha256", Template: "ts=${ts}&nonce=${nonce}"},
+	}
+	if err := Validate(spec); err == nil {
+		t.Fatal("缺 secretRef 的 signer 必须被拒")
+	}
+	spec.Signer.SecretRef = "shop-hmac"
+	if err := Validate(spec); err != nil {
+		t.Fatalf("补齐 secretRef 后应通过：%v", err)
+	}
+	// md5-concat 不需要密钥，可以不填。
+	spec.Signer = &model.Signer{Algo: "md5-concat", Template: "a=${rawBody}"}
+	if err := Validate(spec); err != nil {
+		t.Fatalf("md5-concat 不该要求 secretRef：%v", err)
+	}
+}

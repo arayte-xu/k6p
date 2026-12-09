@@ -153,3 +153,31 @@ func TestDuplicateStepsProbedOnce(t *testing.T) {
 		t.Fatalf("hits = %d, want 1", hits)
 	}
 }
+
+// 密钥没配时预检必须提前拦住：发起之后每个请求都带错签名，报告会像「系统不稳」。
+func TestPreflightSignerSecret(t *testing.T) {
+	spec := specFor("http://127.0.0.1:9", "/pay")
+	spec.Signer = &model.Signer{
+		Algo:      "hmac-sha256",
+		SecretRef: "shop-hmac",
+		Template:  "ts=${ts}&nonce=${nonce}",
+	}
+
+	res := Run(context.Background(), spec, Options{SkipCapacity: true, Timeout: time.Second})
+	if res.Verdict != LevelFail {
+		t.Fatalf("verdict = %s, want fail", res.Verdict)
+	}
+	if got := levelOf(res, "signer.secret"); got != LevelFail {
+		t.Fatalf("signer.secret = %q, want fail (checks=%+v)", got, res.Checks)
+	}
+	// 密钥缺失时不该再去探测目标：先修密钥，探测没有意义。
+	if c := checkNamed(res, "probe"); c != nil {
+		t.Errorf("密钥缺失时不该继续探测：%+v", *c)
+	}
+
+	t.Setenv("K6P_SECRET_SHOP_HMAC", "s3cret")
+	res = Run(context.Background(), spec, Options{SkipCapacity: true, Timeout: time.Second})
+	if got := levelOf(res, "signer.secret"); got != LevelPass {
+		t.Fatalf("signer.secret = %q, want pass (checks=%+v)", got, res.Checks)
+	}
+}

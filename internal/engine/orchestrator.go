@@ -14,6 +14,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/metrics"
 	"github.com/arayte-xu/k6p/internal/observe"
+	"github.com/arayte-xu/k6p/internal/secrets"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
 )
@@ -267,6 +268,20 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 		return
 	}
 
+	// 签名密钥在拉起任何分片之前解析：解析不出来就别起 k6。
+	// 带着空密钥跑，服务端会回一片 401，报告上看起来是「系统不稳定」。
+	signEnv, err := secrets.SignerEnv(&run.Spec)
+	if err != nil {
+		// 分片已经落库了，别让它们停在 pending：界面上「排队中」会让人以为是排队等机器。
+		for i := range shards {
+			shards[i].Status = "failed"
+			shards[i].Error = err.Error()
+			_ = o.store.UpdateShard(ctx, &shards[i])
+		}
+		o.finishWithError(ctx, run, err.Error())
+		return
+	}
+
 	// 4. 拉起全部分片，先暂停。
 	o.setStatus(ctx, run.ID, store.RunProvisioning, "")
 	handles := make([]ShardHandle, 0, len(plan.Shards))
@@ -280,7 +295,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 			Index:      i,
 			Script:     res.Script,
 			BaseURL:    baseURL,
-			Env:        sp.Env,
+			Env:        secrets.Merge(sp.Env, signEnv),
 			Segment:    sp.Segment,
 			SegmentSeq: sp.SegmentSeq,
 			Dir:        dir,

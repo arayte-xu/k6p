@@ -115,6 +115,14 @@ func Validate(spec *model.Spec) error {
 	if spec.Signer != nil && spec.Signer.Algo == "rsa-sha256" {
 		return fmt.Errorf("compiler: rsa-sha256 needs the xk6-crypto extension; use advanced script mode")
 	}
+	// 没有 secretRef 的签名配置是死配置：脚本会读 __ENV.SIGN_SECRET，跑起来才算得出空签名。
+	// 在这里拦住，比在服务端收到一片 401 之后再去猜要便宜得多。
+	if spec.Signer != nil && spec.Signer.Algo != "md5-concat" && spec.Signer.SecretRef == "" {
+		return fmt.Errorf("compiler: signer.secretRef is required（密钥值不进 spec，只写名字，运行时由密钥库解析）")
+	}
+	if spec.Signer != nil && spec.Signer.Template == "" {
+		return fmt.Errorf("compiler: signer.template is required")
+	}
 
 	seen := map[string]bool{}
 	for i, s := range spec.Flow {

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "name": "带签名的开放接口",
+  "description": "演示声明式签名：secretRef 只写名字，密钥由控制面在运行期解析并注入，脚本和 spec 里都没有明文。",
+  "mode": "load",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "constant-arrival-rate",
+    "rate": 30,
+    "timeUnit": "1s",
+    "duration": "2m",
+    "preAllocatedVUs": 10,
+    "maxVUs": 100
+  },
+  "signer": {
+    "algo": "hmac-sha256",
+    "secretRef": "shop-hmac",
+    "template": "appId=perf&ts=${ts}&nonce=${nonce}&body=${rawBody}",
+    "headers": {
+      "X-App-Id": "perf",
+      "X-Timestamp": "${ts}",
+      "X-Nonce": "${nonce}",
+      "X-Sign": "${sign}"
+    }
+  },
+  "flow": [
+    {
+      "id": "query",
+      "method": "POST",
+      "path": "/open/v1/query",
+      "headers": { "Content-Type": "application/json" },
+      "body": { "appId": "perf", "page": 1, "size": 20 },
+      "checks": [
+        { "name": "查询返回 200", "expr": "r.status === 200" },
+        { "name": "签名被接受", "expr": "r.json('code') === 0" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 600,
+    "errorRate": 0.01
+  },
+  "abort": {
+    "errorRate": 0.3,
+    "p95": 2000,
+    "consecutive": 3
+  }
+}

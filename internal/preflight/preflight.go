@@ -19,6 +19,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
+	"github.com/arayte-xu/k6p/internal/secrets"
 	"github.com/arayte-xu/k6p/pkg/model"
 )
 
@@ -103,6 +104,17 @@ func Run(ctx context.Context, spec *model.Spec, opt Options) Result {
 		return finish(res, start)
 	}
 	add(Check{Name: "target.guard", Level: LevelPass, Detail: "目标地址允许发起"})
+
+	// 2.5 签名密钥：能在编译期查的就别留到运行期。密钥没配时 k6 照样能起来，
+	//     只是每个请求都带着错签名，服务端回一片 401，报告看起来像「系统不稳」。
+	if spec.Signer != nil && spec.Signer.Algo != "md5-concat" {
+		if _, err := secrets.SignerEnv(spec); err != nil {
+			add(Check{Name: "signer.secret", Level: LevelFail, Detail: err.Error(),
+				Hint: "签名密钥只在控制面解析，不写进 spec；配好 K6P_SECRET_<名字> 或 K6P_SECRETS_FILE"})
+			return finish(res, start)
+		}
+		add(Check{Name: "signer.secret", Level: LevelPass, Detail: "签名密钥可用（" + spec.Signer.SecretRef + "）"})
+	}
 
 	// 3. 可达性：逐个接口真打一次。这是预检里唯一有外部副作用的动作，
 	//    但每个接口最多一次、且带独立超时。

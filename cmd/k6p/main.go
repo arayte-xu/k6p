@@ -452,9 +452,13 @@ func printReport(rep *report.Report) {
 	fmt.Println()
 	fmt.Println("结论:", conclusionLabel(rep.Conclusion), "-", rep.Headline)
 	fmt.Printf("状态: %s\n", rep.Status)
+	if rep.Error != "" {
+		fmt.Printf("原因: %s\n", rep.Error)
+	}
 	if rep.Status != string(store.RunCompleted) {
 		for _, sh := range rep.Shards {
-			if sh.Error != "" {
+			// 执行级原因已经印过了，分片再印一遍同样的长句只是噪音。
+			if sh.Error != "" && sh.Error != rep.Error {
 				fmt.Printf("分片 %d 失败: %s\n", sh.Seq, sh.Error)
 			}
 		}
@@ -473,6 +477,11 @@ func printReport(rep *report.Report) {
 		fmt.Println()
 		fmt.Println("阈值:")
 		for _, t := range rep.Thresholds {
+			// 没有样本时算出来的 0 几乎一定「通过」，看起来像好消息，其实是没数据。
+			if t.Note != "" {
+				fmt.Printf("  [无数据] %s %s %s %.2f（%s）\n", t.Metric, t.Stat, t.Op, t.Value, t.Note)
+				continue
+			}
 			mark := "PASS"
 			if !t.Passed {
 				mark = "FAIL"

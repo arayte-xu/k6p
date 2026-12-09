@@ -30,6 +30,12 @@ func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []store.Schedule{}
 	}
+	t, ok := s.identity(w, r)
+	if !ok {
+		return
+	}
+	set, all := s.visibleProjects(r.Context(), t)
+	list = filterByProject(list, set, all, func(sch store.Schedule) string { return sch.ProjectID })
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -52,6 +58,9 @@ func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "scenario not found")
 		return
 	}
+	if _, ok := s.guard(w, r, sc.ProjectID, "edit"); !ok {
+		return
+	}
 	expr, err := cron.Parse(req.Cron)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -72,12 +81,16 @@ func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	triggeredBy := req.TriggeredBy
+	if triggeredBy == "" && s.tenant.Strict {
+		triggeredBy = s.tenantOf(r).Actor
+	}
 	sch := &store.Schedule{
 		ScenarioID:  sc.ID,
 		Cron:        expr.String(),
 		Shards:      req.Shards,
 		BaseURL:     req.BaseURL,
-		TriggeredBy: defaultStr(req.TriggeredBy, "schedule"),
+		TriggeredBy: defaultStr(triggeredBy, "schedule"),
 		Enabled:     enabled,
 		NextRunAt:   &next,
 	}
@@ -95,6 +108,9 @@ func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request) {
 	cur, err := s.store.GetSchedule(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "schedule not found")
+		return
+	}
+	if _, ok := s.guard(w, r, cur.ProjectID, "edit"); !ok {
 		return
 	}
 	var req scheduleRequest
@@ -137,6 +153,11 @@ func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteSchedule(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if cur, err := s.store.GetSchedule(r.Context(), id); err == nil {
+		if _, ok := s.guard(w, r, cur.ProjectID, "edit"); !ok {
+			return
+		}
+	}
 	if err := s.store.DeleteSchedule(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

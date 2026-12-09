@@ -62,6 +62,13 @@ func (s *Server) listScenarios(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 严格模式下「看不见」比「点了 403」更好：列表里根本不该出现别人的项目。
+	t, ok := s.identity(w, r)
+	if !ok {
+		return
+	}
+	set, all := s.visibleProjects(r.Context(), t)
+	list = filterByProject(list, set, all, func(sc store.Scenario) string { return sc.ProjectID })
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -92,6 +99,16 @@ func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
 
 	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode),
 		ProjectID: defaultStr(req.ProjectID, "default")}
+	// 严格模式下「谁第一个在空项目里建场景，谁就是 owner」：这是唯一不需要管理员
+	// 介入就能建项目的路径，否则新项目永远没人有资格加第一个成员。
+	if t, ok := s.identity(w, r); !ok {
+		return
+	} else {
+		s.claimProject(r, t, sc.ProjectID)
+	}
+	if _, ok := s.guard(w, r, sc.ProjectID, "edit"); !ok {
+		return
+	}
 	sc.RevisionActor = resolveActor(r, "")
 	if sc.Mode == "" {
 		sc.Mode = string(model.ModeLoad)
@@ -115,6 +132,9 @@ func (s *Server) getScenario(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "scenario not found")
 		return
 	}
+	if _, ok := s.guard(w, r, sc.ProjectID, "view"); !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, sc)
 }
 
@@ -123,6 +143,9 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.store.GetScenario(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	if _, ok := s.guard(w, r, existing.ProjectID, "edit"); !ok {
 		return
 	}
 
@@ -151,7 +174,11 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 	// 谁改的、为什么改：修订记录里这两列比脚本 diff 更常被问起。
 	existing.RevisionActor = resolveActor(r, "")
 	existing.RevisionNote = req.Note
-	if req.ProjectID != "" {
+	if req.ProjectID != "" && req.ProjectID != existing.ProjectID {
+		// 把场景搬到另一个项目，等于在那边新写一份：两个项目都得有 edit。
+		if _, ok := s.guard(w, r, req.ProjectID, "edit"); !ok {
+			return
+		}
 		existing.ProjectID = req.ProjectID
 	}
 
@@ -171,6 +198,11 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteScenario(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if sc, err := s.store.GetScenario(r.Context(), id); err == nil {
+		if _, ok := s.guard(w, r, sc.ProjectID, "edit"); !ok {
+			return
+		}
+	}
 	if err := s.store.DeleteScenario(r.Context(), id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -183,6 +215,9 @@ func (s *Server) compileScenario(w http.ResponseWriter, r *http.Request) {
 	sc, err := s.store.GetScenario(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	if _, ok := s.guard(w, r, sc.ProjectID, "view"); !ok {
 		return
 	}
 	res, err := compiler.CompileSpec(&sc.Spec)
@@ -502,6 +537,20 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 	// 项目从场景继承：执行归谁，看场景写在哪个项目下。
 	// 不读请求头——否则谁都能把一次 500 VU 的执行记到别人项目头上。
 	project := defaultStr(sc.ProjectID, "default")
+	// 权限先于配额：不是这个项目的人，连「满了没满」都不该知道。
+	// 判定用「人」，配额归属用「桶」：cron 触发时 Actor 是 schedule:<id>，
+	// 真正该被判定的是这条规则的创建者。
+	subject := requester
+	if strings.HasPrefix(requester, "schedule:") {
+		subject = defaultStr(req.TriggeredBy, requester)
+	}
+	if role, ok := s.allowProject(ctx, subject, project, "edit"); !ok {
+		who := "不是项目 " + project + " 的成员"
+		if role != "" {
+			who = "在项目 " + project + " 里是 " + role
+		}
+		return nil, http.StatusForbidden, fmt.Errorf("%s，不能在这个项目里发起执行", who)
+	}
 	if err := s.checkQuota(ctx, requester, project, plan.TotalVUs); err != nil {
 		var ex *quota.Exceeded
 		if req.Queue && errors.As(err, &ex) && queueableKind(ex.Kind) {
@@ -576,6 +625,12 @@ func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	t, ok := s.identity(w, r)
+	if !ok {
+		return
+	}
+	set, all := s.visibleProjects(r.Context(), t)
+	list = filterByProject(list, set, all, func(run store.Run) string { return run.ProjectID })
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -584,6 +639,9 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	run, err := s.store.GetRun(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
 		return
 	}
 	shards, _ := s.store.ListShards(r.Context(), id)
@@ -607,6 +665,11 @@ func (s *Server) stopRun(w http.ResponseWriter, r *http.Request) {
 	graceful := req.Mode != "force"
 
 	id := r.PathValue("id")
+	if run, err := s.store.GetRun(r.Context(), id); err == nil {
+		if _, ok := s.guard(w, r, run.ProjectID, "edit"); !ok {
+			return
+		}
+	}
 	// 排队中的执行没有分片可停，走「退出队列」：状态直接到 aborted，
 	// 后台扫队时会跳过它，不会轮到又把它拉起来。
 	if run, err := s.store.GetRun(r.Context(), id); err == nil && run.Status == store.RunQueued {
@@ -628,6 +691,9 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	run, err := s.store.GetRun(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
 		return
 	}
 	shards, err := s.store.ListShards(r.Context(), id)
@@ -655,6 +721,9 @@ func (s *Server) observeSeries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "run not found")
 		return
 	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+		return
+	}
 	samples, err := s.store.ListSamples(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -673,8 +742,12 @@ func (s *Server) observeSeries(w http.ResponseWriter, r *http.Request) {
 // 只取 completed：aborted / failed 的 p95 只覆盖停止前的一段，混进趋势图会出现假断崖。
 func (s *Server) scenarioTrend(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := s.store.GetScenario(r.Context(), id); err != nil {
+	scn, err := s.store.GetScenario(r.Context(), id)
+	if err != nil {
 		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	if _, ok := s.guard(w, r, scn.ProjectID, "view"); !ok {
 		return
 	}
 
@@ -721,6 +794,11 @@ func (s *Server) scenarioTrend(w http.ResponseWriter, r *http.Request) {
 // 打开一条已结束的执行只会看到一张空白画布。
 func (s *Server) runTimeline(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if run, err := s.store.GetRun(r.Context(), id); err == nil {
+		if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+			return
+		}
+	}
 	samples, err := s.store.ListSamples(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -738,6 +816,9 @@ func (s *Server) compareRun(w http.ResponseWriter, r *http.Request) {
 	run, err := s.store.GetRun(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.comparisonFor(r.Context(), run))
@@ -777,6 +858,9 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "run not found")
 		return
 	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+		return
+	}
 	shards, _ := s.store.ListShards(r.Context(), id)
 	insights, _ := s.store.ListInsights(r.Context(), id)
 	samples, _ := s.store.ListSamples(r.Context(), id)
@@ -811,6 +895,11 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
+	if run, err := s.store.GetRun(r.Context(), runID); err == nil {
+		if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+			return
+		}
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
@@ -1088,6 +1177,9 @@ func (s *Server) analyzeRun(w http.ResponseWriter, r *http.Request) {
 	run, err := s.store.GetRun(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
 		return
 	}
 	shards, _ := s.store.ListShards(r.Context(), id)

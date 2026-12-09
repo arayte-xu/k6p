@@ -32,8 +32,12 @@ type revisionView struct {
 // 而不是「一共改了多少」。所以第一版（rev=1）永远是「无变化」：它是起点。
 func (s *Server) listScenarioRevisions(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, err := s.store.GetScenario(r.Context(), id); err != nil {
+	sc, err := s.store.GetScenario(r.Context(), id)
+	if err != nil {
 		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+	if _, ok := s.guard(w, r, sc.ProjectID, "view"); !ok {
 		return
 	}
 	revs, err := s.store.ListScenarioRevisions(r.Context(), id)

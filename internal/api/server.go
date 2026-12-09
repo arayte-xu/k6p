@@ -37,6 +37,8 @@ type Server struct {
 	log       *slog.Logger
 	// queue 是「配额满了先排队」的节拍与上限，见 queue.go。
 	queue QueueOptions
+	// tenant 是可见性隔离的开关与管理员名单，见 tenant.go。
+	tenant TenantOptions
 	// launch 让单测换掉「怎么把一条执行跑起来」。队列要验的是调度、
 	// 状态机和顺序，不是 k6 进程；真跑一次要几百毫秒，还会污染测试机的进程表。
 	launch func(*store.Run, int) error
@@ -67,6 +69,7 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		startedAt: time.Now(),
 		log:       log,
 		queue:     DefaultQueueOptions(),
+		tenant:    TenantFromEnv(),
 	}
 }
 
@@ -124,6 +127,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/projects/{id}", s.getProject)
 	mux.HandleFunc("PUT /api/v1/projects/{id}", s.updateProject)
 	mux.HandleFunc("DELETE /api/v1/projects/{id}", s.deleteProject)
+	// 成员：谁能看、谁能跑、谁能管人。严格模式下这才是可见性的依据。
+	mux.HandleFunc("GET /api/v1/projects/{id}/members", s.listProjectMembers)
+	mux.HandleFunc("POST /api/v1/projects/{id}/members", s.addProjectMember)
+	mux.HandleFunc("DELETE /api/v1/projects/{id}/members/{actor}", s.removeProjectMember)
 
 	mux.HandleFunc("GET /api/v1/agents", s.listAgents)
 	mux.HandleFunc("POST /api/v1/estimate", s.estimate)

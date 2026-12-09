@@ -1176,3 +1176,107 @@ jobs:
 
           kill "$QPID" || true
           echo "queue e2e ok"
+
+      - name: 别人的项目，我看不见也跑不了
+        run: |
+          # 打开可见性隔离（K6P_TENANT_STRICT=1）：项目从「一个标签」变成一道边界。
+          # 默认是关的，所以前面 30 步的行为一行没变；这一步验打开之后的样子。
+          K6P_TENANT_STRICT=1 K6P_TENANT_ADMINS=alice ./bin/k6p-server -addr :18120 \
+              -db /tmp/k6p-tenant.db -work /tmp/runs-tenant -max-shards 2 \
+              > /tmp/tenant-server.log 2>&1 &
+          TPID=$!
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:18120/healthz >/dev/null && break; sleep 0.5; done
+
+          B=http://127.0.0.1:18120
+          # 不带身份头：严格模式下连「有什么」都不该告诉匿名者
+          CODE=$(curl -s -o /tmp/t1.json -w '%{http_code}' "$B/api/v1/scenarios")
+          test "$CODE" = "401" || { echo "::error::没有身份应 401，得到 $CODE（$(cat /tmp/t1.json)）"; exit 1; }
+          grep -q 'X-K6P-Actor' /tmp/t1.json || { echo "::error::401 应说清缺什么（$(cat /tmp/t1.json)）"; exit 1; }
+
+          mkscen2() {  # $1=actor $2=名字 $3=project
+            jq -n --arg n "$2" '{version:1,name:$n,
+              target:{baseUrl:"http://127.0.0.1:18120",env:"local"},
+              load:{model:"constant-vus",vus:1,duration:"2s"},
+              flow:[{id:"h",method:"GET",path:"/healthz"}]}' > /tmp/tspec.json
+            jq -n --slurpfile s /tmp/tspec.json --arg n "$2" --arg p "$3" \
+              '{name:$n, projectId:$p, spec:$s[0]}' \
+              | curl -sf -X POST "$B/api/v1/scenarios" -H "X-K6P-Actor: $1" \
+                  -H 'Content-Type: application/json' -d @- | jq -r '.ID'
+          }
+
+          # alice 是管理员：先建项目，再在项目里建场景
+          curl -sf -X POST "$B/api/v1/projects" -H 'X-K6P-Actor: alice' \
+            -H 'Content-Type: application/json' -d '{"id":"checkout","name":"结算"}' > /dev/null
+          A_SCN=$(mkscen2 alice 结算场景 checkout)
+          test -n "$A_SCN" -a "$A_SCN" != "null" || { echo "::error::alice 的场景没建出来"; exit 1; }
+          # bob 在空项目里建场景 → 他就是 payments 的 owner（不用管理员先加他）
+          B_SCN=$(mkscen2 bob 支付场景 payments)
+          test -n "$B_SCN" -a "$B_SCN" != "null" || { echo "::error::bob 的场景没建出来"; exit 1; }
+
+          # 1) 列表隔离：bob 只看得见自己的项目
+          N=$(curl -sf "$B/api/v1/scenarios" -H 'X-K6P-Actor: bob' | jq 'length')
+          test "$N" = "1" || { echo "::error::bob 应只看见 1 个场景，得到 $N"; exit 1; }
+          NP=$(curl -sf "$B/api/v1/projects" -H 'X-K6P-Actor: bob' | jq -r '[.[].ID] | join(",")')
+          echo "bob projects: $NP"
+          case "$NP" in
+            *checkout*) echo "::error::bob 不该看见 checkout 项目（$NP）"; exit 1;;
+          esac
+
+          # 2) 点名别人的场景：403，且话里要有「不是项目 checkout 的成员」
+          CODE=$(curl -s -o /tmp/t2.json -w '%{http_code}' "$B/api/v1/scenarios/$A_SCN" -H 'X-K6P-Actor: bob')
+          test "$CODE" = "403" || { echo "::error::别人的场景应 403，得到 $CODE（$(cat /tmp/t2.json)）"; exit 1; }
+          grep -q '不是项目 checkout 的成员' /tmp/t2.json || {
+            echo "::error::403 应说明找 owner 加人（$(cat /tmp/t2.json)）"; exit 1; }
+          CODE=$(curl -s -o /tmp/t2b.json -w '%{http_code}' -X POST "$B/api/v1/runs" -H 'X-K6P-Actor: bob' \
+            -H 'Content-Type: application/json' -d "{\"scenarioId\":\"$A_SCN\"}")
+          test "$CODE" = "403" || { echo "::error::别人的场景不该能发起执行，得到 $CODE（$(cat /tmp/t2b.json)）"; exit 1; }
+
+          # 3) 加成 viewer：能看，不能改、不能跑
+          curl -sf -X POST "$B/api/v1/projects/checkout/members" -H 'X-K6P-Actor: alice' \
+            -H 'Content-Type: application/json' -d '{"actor":"bob","role":"viewer"}' > /dev/null
+          N=$(curl -sf "$B/api/v1/scenarios" -H 'X-K6P-Actor: bob' | jq 'length')
+          test "$N" = "2" || { echo "::error::加为 viewer 后应看见 2 个场景，得到 $N"; exit 1; }
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/scenarios/$A_SCN" -H 'X-K6P-Actor: bob')" = "200" || {
+            echo "::error::viewer 应该看得见场景"; exit 1; }
+          CODE=$(curl -s -o /tmp/t3.json -w '%{http_code}' -X PUT "$B/api/v1/scenarios/$A_SCN" \
+            -H 'X-K6P-Actor: bob' -H 'Content-Type: application/json' \
+            -d "{\"name\":\"改个名\",\"spec\":$(jq -c . /tmp/tspec.json)}")
+          test "$CODE" = "403" || { echo "::error::viewer 不该能改，得到 $CODE（$(cat /tmp/t3.json)）"; exit 1; }
+          grep -q 'viewer' /tmp/t3.json || { echo "::error::403 应说明他是 viewer（$(cat /tmp/t3.json)）"; exit 1; }
+
+          # 4) 提成 editor：能跑，但仍然管不了人
+          curl -sf -X POST "$B/api/v1/projects/checkout/members" -H 'X-K6P-Actor: alice' \
+            -H 'Content-Type: application/json' -d '{"actor":"bob","role":"editor"}' > /dev/null
+          CODE=$(curl -s -o /tmp/t4.json -w '%{http_code}' -X POST "$B/api/v1/runs" -H 'X-K6P-Actor: bob' \
+            -H 'Content-Type: application/json' -d "{\"scenarioId\":\"$A_SCN\",\"shards\":1}")
+          test "$CODE" = "201" || { echo "::error::editor 应能发起执行，得到 $CODE（$(cat /tmp/t4.json)）"; exit 1; }
+          RUN=$(jq -r '.ID // .id' /tmp/t4.json)
+          ST=""
+          for i in $(seq 1 60); do
+            ST=$(curl -sf "$B/api/v1/runs/$RUN" -H 'X-K6P-Actor: bob' | jq -r '.run.Status // .Status')
+            [ "$ST" = "completed" ] && break
+            [ "$ST" = "failed" ] && break
+            sleep 0.5
+          done
+          test "$ST" = "completed" || { echo "::error::editor 起的执行应跑完，得到 $ST"; exit 1; }
+          # 别人（carol，谁都不是）看不到这次执行：连详情都是 403
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN" -H 'X-K6P-Actor: carol')
+          test "$CODE" = "403" || { echo "::error::非成员不该看得见执行，得到 $CODE"; exit 1; }
+          CODE=$(curl -s -o /tmp/t5.json -w '%{http_code}' -X POST "$B/api/v1/projects/checkout/members" \
+            -H 'X-K6P-Actor: bob' -H 'Content-Type: application/json' -d '{"actor":"carol","role":"viewer"}')
+          test "$CODE" = "403" || { echo "::error::editor 不该能管人，得到 $CODE（$(cat /tmp/t5.json)）"; exit 1; }
+          grep -q 'admin' /tmp/t5.json || { echo "::error::403 应说明需要 admin（$(cat /tmp/t5.json)）"; exit 1; }
+
+          # 5) 不能把自己删掉，那等于把项目锁死
+          CODE=$(curl -s -o /tmp/t6.json -w '%{http_code}' -X DELETE \
+            "$B/api/v1/projects/checkout/members/alice" -H 'X-K6P-Actor: alice')
+          test "$CODE" = "409" || { echo "::error::删自己应 409，得到 $CODE（$(cat /tmp/t6.json)）"; exit 1; }
+          grep -q '不能删掉自己' /tmp/t6.json || { echo "::error::409 应说明原因（$(cat /tmp/t6.json)）"; exit 1; }
+
+          # 6) 移出项目之后，立刻回到「看不见」
+          curl -sf -X DELETE "$B/api/v1/projects/checkout/members/bob" -H 'X-K6P-Actor: alice' > /dev/null
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/scenarios/$A_SCN" -H 'X-K6P-Actor: bob')
+          test "$CODE" = "403" || { echo "::error::移出项目后应立刻看不见，得到 $CODE"; exit 1; }
+
+          kill "$TPID" || true
+          echo "tenant e2e ok"

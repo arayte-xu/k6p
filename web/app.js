@@ -3,6 +3,13 @@
  */
 
 const app = document.getElementById('app');
+// 深链参数：?actor=alice 记住「我是谁」，?members=checkout 打开项目成员面板。
+// 严格模式下每个请求都要带 X-K6P-Actor，没有它连场景列表都是 401——
+// 浏览器里又没法自己加头，所以给一个能写进 localStorage 的入口。
+const pageParams = new URLSearchParams(location.search);
+if (pageParams.get('actor')) {
+  try { localStorage.setItem('k6p.actor', pageParams.get('actor')); } catch (e) { /* 隐私模式下写不了，忽略 */ }
+}
 const nav = document.getElementById('nav');
 const healthEl = document.getElementById('health');
 
@@ -1558,6 +1565,83 @@ async function renderAgents() {
 // 项目页回答的是「这套系统在我们这儿是个什么东西」：
 // 有几个场景、一共跑过多少次、今天还剩多少额度。
 // 它不是权限表——没有成员、没有可见性，这一层只做归属与用量。
+// showMembers 画出某个项目的成员，并就地增删。
+//
+// 只有严格模式（K6P_TENANT_STRICT=1）下这张表才决定可见性；宽松模式下它是「以后要用的名单」，
+// 加了也不影响谁能看到什么——界面上得说清这一点，否则会以为加了就等于隔离。
+async function showMembers(id) {
+  const box = document.getElementById('pj-members');
+  if (!box) return;
+  box.innerHTML = `<div class="card"><h3>项目 <span style="text-transform:none">${esc(id)}</span> · 成员</h3><div class="muted">加载中…</div></div>`;
+  let list = [];
+  try {
+    list = await api('/api/v1/projects/' + encodeURIComponent(id) + '/members');
+  } catch (e) {
+    box.innerHTML = `<div class="card"><h3>项目 <span style="text-transform:none">${esc(id)}</span> · 成员</h3>
+      <div><span class="tag fail">看不了</span> ${esc(e.message)}</div>
+      <div class="muted" style="margin-top:8px">严格模式下只有成员才能看成员；找这个项目的 owner 把你加进去。</div></div>`;
+    return;
+  }
+  const roleTag = r => `<span class="tag ${r === 'owner' ? 'pass' : r === 'editor' ? 'doubtful' : ''}">${esc(r)}</span>`;
+  box.innerHTML = `
+    <div class="card">
+      <h3>项目 <span style="text-transform:none">${esc(id)}</span> · 成员（${list.length}）</h3>
+      ${list.length === 0 ? `<div class="muted">还没有成员。严格模式下这里空着，就意味着只有管理员进得来。</div>` : `
+      <table>
+        <thead><tr><th>谁</th><th>角色</th><th>加入时间</th><th></th></tr></thead>
+        <tbody>
+          ${list.map(m => `
+            <tr>
+              <td class="mono">${esc(m.actor)}${m.actor === (localStorage.getItem('k6p.actor') || '') ? ' <span class="tag pass">我</span>' : ''}</td>
+              <td>${roleTag(m.role)}</td>
+              <td class="muted">${m.createdAt ? new Date(m.createdAt).toLocaleString('zh-CN') : ''}</td>
+              <td class="row"><button class="btn" data-rm="${esc(m.actor)}">移出</button></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+      <div class="row" style="margin-top:10px">
+        <input id="mb-actor" class="mono" placeholder="谁（如 bob）" style="width:180px">
+        <select id="mb-role">
+          <option value="viewer">viewer：只能看</option>
+          <option value="editor">editor：能改能跑</option>
+          <option value="owner">owner：还能管人</option>
+        </select>
+        <button class="btn primary" id="mb-add">加进来</button>
+        <span class="muted">owner ⊃ editor ⊃ viewer；加人不给角色默认 viewer。</span>
+      </div>
+    </div>`;
+
+  const add = document.getElementById('mb-add');
+  if (add) {
+    add.onclick = async () => {
+      const actor = document.getElementById('mb-actor').value.trim();
+      if (!actor) return;
+      try {
+        await api('/api/v1/projects/' + encodeURIComponent(id) + '/members', {
+          method: 'POST',
+          body: JSON.stringify({ actor, role: document.getElementById('mb-role').value }),
+        });
+        showMembers(id);
+      } catch (e) {
+        alert('加人失败：' + e.message);
+      }
+    };
+  }
+  box.querySelectorAll('[data-rm]').forEach(b => {
+    b.onclick = async () => {
+      const actor = b.dataset.rm;
+      if (!confirm(`把 ${actor} 移出项目 ${id}？`)) return;
+      try {
+        await api('/api/v1/projects/' + encodeURIComponent(id) + '/members/' + encodeURIComponent(actor),
+          { method: 'DELETE' });
+        showMembers(id);
+      } catch (e) {
+        alert('移出失败：' + e.message);
+      }
+    };
+  });
+}
+
 async function renderProjects() {
   app.innerHTML = `<div class="muted">加载中…</div>`;
   let list = [];
@@ -1602,6 +1686,7 @@ async function renderProjects() {
               <td>${p.underQuota ? bar(p.today, p.maxDaily) : '<span class="muted">未配置</span>'}</td>
               <td class="row">
                 <button class="btn" data-use="${esc(p.ID)}">切到</button>
+                <button class="btn" data-members="${esc(p.ID)}">成员</button>
                 <button class="btn" data-rename="${esc(p.ID)}">改名</button>
                 ${p.ID === 'default' ? '' : `<button class="btn" data-del="${esc(p.ID)}">删除</button>`}
               </td>
@@ -1613,6 +1698,7 @@ async function renderProjects() {
         否则下次一引用又会自动建回来。
       </div>
     </div>
+    <div id="pj-members"></div>
   `;
 
   const create = document.getElementById('pj-create');
@@ -1642,6 +1728,10 @@ async function renderProjects() {
       renderProjects();
     };
   });
+  app.querySelectorAll('[data-members]').forEach(b => {
+    b.onclick = () => showMembers(b.dataset.members);
+  });
+  if (pageParams.get('members')) showMembers(pageParams.get('members'));
   app.querySelectorAll('[data-rename]').forEach(b => {
     b.onclick = async () => {
       const id = b.dataset.rename;

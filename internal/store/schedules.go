@@ -15,12 +15,14 @@ func scanSchedule(sc interface{ Scan(...any) error }) (*Schedule, error) {
 		s                   Schedule
 		enabled             int
 		last, next, created string
+		project             string
 	)
 	if err := sc.Scan(&s.ID, &s.ScenarioID, &s.Cron, &s.Shards, &s.BaseURL, &s.TriggeredBy,
-		&enabled, &last, &next, &created); err != nil {
+		&enabled, &last, &next, &created, &project); err != nil {
 		return nil, err
 	}
 	s.Enabled = enabled != 0
+	s.ProjectID = project
 	s.LastRunAt = parseTime(last)
 	s.NextRunAt = parseTime(next)
 	if t := parseTime(created); t != nil {
@@ -67,7 +69,8 @@ func boolInt(b bool) int {
 func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT s.id, s.scenario_id, s.cron, s.shards, s.base_url, s.triggered_by,
-		        s.enabled, s.last_run_at, s.next_run_at, s.created_at, COALESCE(sc.name, '')
+		        s.enabled, s.last_run_at, s.next_run_at, s.created_at, COALESCE(sc.name, ''),
+		        COALESCE(sc.project_id, 'default')
 		   FROM schedule s LEFT JOIN scenario sc ON sc.id = s.scenario_id
 		  ORDER BY s.enabled DESC, s.next_run_at ASC`)
 	if err != nil {
@@ -83,7 +86,7 @@ func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 			last, next, created, name string
 		)
 		if err := rows.Scan(&sc.ID, &sc.ScenarioID, &sc.Cron, &sc.Shards, &sc.BaseURL, &sc.TriggeredBy,
-			&enabled, &last, &next, &created, &name); err != nil {
+			&enabled, &last, &next, &created, &name, &sc.ProjectID); err != nil {
 			return nil, fmt.Errorf("store: scan schedule: %w", err)
 		}
 		sc.Enabled = enabled != 0
@@ -100,7 +103,12 @@ func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 
 // GetSchedule 按 ID 取一条。
 func (s *Store) GetSchedule(ctx context.Context, id string) (*Schedule, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM schedule WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx,
+		`SELECT s.id, s.scenario_id, s.cron, s.shards, s.base_url, s.triggered_by,
+		        s.enabled, s.last_run_at, s.next_run_at, s.created_at,
+		        COALESCE(sc.project_id, 'default')
+		   FROM schedule s LEFT JOIN scenario sc ON sc.id = s.scenario_id
+		  WHERE s.id = ?`, id)
 	sc, err := scanSchedule(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("store: schedule %s not found", id)

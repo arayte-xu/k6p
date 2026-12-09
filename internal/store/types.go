@@ -94,6 +94,7 @@ type Schedule struct {
 	ID           string
 	ScenarioID   string
 	ScenarioName string // 列表展示用，落库时不存，读的时候 join 出来
+	ProjectID    string // 同理：从场景 join 出来，可见性隔离按它判定
 	Cron         string
 	Shards       int
 	BaseURL      string

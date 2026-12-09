@@ -11,7 +11,8 @@ import (
 
 // 项目目录：把「哪套系统」从字符串标签变成一个能查、能统计、能改名的对象。
 //
-// 它不是权限边界。没有成员、没有可见性隔离——那些要等账号体系。
+// 它本身不是权限边界：成员与可见性在 tenant.go / members.go 里，
+// 那两层用 project_member 表判定「谁能看见这个项目」，这里只管项目本体与用量。
 // 这一层解决的问题是「项目列表在哪」：没有目录时，拼错一个 projectId 就凭空多出一个项目，
 // 而且没有任何地方能看出「checkout 有 3 个场景、今天跑了 12 次」。
 
@@ -39,8 +40,17 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	t, ok := s.identity(w, r)
+	if !ok {
+		return
+	}
+	set, all := s.visibleProjects(r.Context(), t)
 	out := make([]projectView, 0, len(list))
 	for _, p := range list {
+		// 严格模式下「我进不去」的项目不列：连「有这个名字」都不该透露。
+		if !all && !set[p.ID] {
+			continue
+		}
 		out = append(out, s.projectUsageView(r, p))
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -63,6 +73,9 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) {
 	p, err := s.store.GetProject(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	if _, ok := s.guard(w, r, p.ID, "view"); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.projectUsageView(r, *p))
@@ -92,6 +105,15 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 建的人就是 owner：否则严格模式下新项目一个成员都没有，
+	// 谁也没资格把第一个人加进去，项目等于建了个空壳。
+	if t, ok := s.identity(w, r); ok && t.Strict && t.Actor != "anonymous" {
+		m := &store.Member{ProjectID: p.ID, Actor: t.Actor, Role: store.RoleOwner}
+		if err := s.store.AddMember(r.Context(), m); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	s.audit(r, "project.create", p.ID, p.Name)
 	writeJSON(w, http.StatusCreated, s.projectUsageView(r, *p))
 }
@@ -101,6 +123,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.store.GetProject(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "project not found")
+		return
+	}
+	// 改名与简介只有 owner 能改：viewer 不该能改掉别人看到的项目名。
+	if _, ok := s.guard(w, r, id, "admin"); !ok {
 		return
 	}
 	var req projectRequest
@@ -128,6 +154,9 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if id == store.DefaultProjectID {
 		writeErr(w, http.StatusConflict, "default 是默认归属，不能删除")
+		return
+	}
+	if _, ok := s.guard(w, r, id, "admin"); !ok {
 		return
 	}
 	scenarios, _ := s.store.CountScenariosByProject(r.Context(), id)

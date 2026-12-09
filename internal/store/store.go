@@ -211,6 +211,18 @@ CREATE TABLE IF NOT EXISTS scenario_revision (
     PRIMARY KEY (scenario_id, rev)
 );
 
+-- project_member 是「谁能在哪个项目里干活」。角色三档，包含关系：
+-- owner 管人，editor 改脚本和发起执行，viewer 只能看。
+CREATE TABLE IF NOT EXISTS project_member (
+    project_id  TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    role        TEXT NOT NULL DEFAULT 'viewer',
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (project_id, actor)
+);
+CREATE INDEX IF NOT EXISTS idx_member_actor ON project_member(actor);
+CREATE INDEX IF NOT EXISTS idx_member_project ON project_member(project_id, role);
+
 CREATE TABLE IF NOT EXISTS project (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL DEFAULT '',

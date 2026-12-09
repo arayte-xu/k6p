@@ -184,3 +184,64 @@ jobs:
           test "$(jq -r .aggregate.requests /tmp/est-rep.json)" -gt 0 || { echo "::error::重建出来的请求数是 0"; exit 1; }
           test "$(jq -r .conclusion /tmp/est-rep.json)" = "doubtful" || { echo "::error::估算却给了结论"; exit 1; }
           test "$(jq -r '.thresholds[0].note' /tmp/est-rep.json)" = "估算，不参与判定" || { echo "::error::阈值没有标成不参与判定"; exit 1; }
+      - name: 配额超限时发起应被 429 挡下
+        run: |
+          K6P_MAX_VUS_PER_RUN=4 K6P_MAX_ACTIVE_RUNS=1 \
+            ./bin/k6p-server -addr :18092 -db /tmp/k6p-quota.db -work /tmp/runs-quota > /tmp/quota-server.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18092/healthz >/dev/null && break; sleep 0.5; done
+
+          # policy 要如实暴露上限与当前用量，控制台靠它显示「进行中 x/y」
+          curl -sf http://127.0.0.1:18092/api/v1/policy > /tmp/q-pol.json || {
+            echo "::error::拿不到 policy"; cat /tmp/quota-server.log; exit 1; }
+          jq -c '.quota' /tmp/q-pol.json
+          test "$(jq -r '.quota.maxActive' /tmp/q-pol.json)" = "1" || { echo "::error::maxActive 没生效"; exit 1; }
+          test "$(jq -r '.quota.maxVUs' /tmp/q-pol.json)" = "4" || { echo "::error::maxVUs 没生效"; exit 1; }
+
+          cat > /tmp/q-big.json <<'EOF'
+          {"version":1,"name":"配额-大","target":{"baseUrl":"http://127.0.0.1:18080","env":"local"},
+           "load":{"model":"constant-vus","vus":10,"duration":"5s"},
+           "flow":[{"id":"root","method":"GET","path":"/"}]}
+          EOF
+          jq -n --slurpfile s /tmp/q-big.json '{name:"配额-大", spec:$s[0]}' > /tmp/q-big-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/q-big-scn.json \
+               http://127.0.0.1:18092/api/v1/scenarios > /tmp/q-big-resp.json || {
+            echo "::error::建大场景失败"; cat /tmp/q-big-resp.json /tmp/quota-server.log; exit 1; }
+          BIG=$(jq -r '.ID // .id' /tmp/q-big-resp.json)
+
+          CODE=$(curl -s -o /tmp/q-big-run.out -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+                 -d "{\"scenarioId\":\"$BIG\",\"shards\":1}" http://127.0.0.1:18092/api/v1/runs)
+          echo "超 VU 的返回码=$CODE"; cat /tmp/q-big-run.out
+          test "$CODE" = "429" || { echo "::error::超过单次 VU 上限却没被拦下（$CODE）"; cat /tmp/quota-server.log; exit 1; }
+          grep -q 'K6P_MAX_VUS_PER_RUN' /tmp/q-big-run.out || { echo "::error::429 提示里没有可执行的下一步"; exit 1; }
+
+          # 被挡下的请求不该在库里留一条「失败的执行」
+          test "$(curl -sf http://127.0.0.1:18092/api/v1/stats | jq -r '.runs')" = "0" || {
+            echo "::error::被配额挡下的请求落库了"; exit 1; }
+
+          cat > /tmp/q-small.json <<'EOF'
+          {"version":1,"name":"配额-小","target":{"baseUrl":"http://127.0.0.1:18080","env":"local"},
+           "load":{"model":"constant-vus","vus":2,"duration":"60s"},
+           "flow":[{"id":"root","method":"GET","path":"/"}]}
+          EOF
+          jq -n --slurpfile s /tmp/q-small.json '{name:"配额-小", spec:$s[0]}' > /tmp/q-small-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/q-small-scn.json \
+               http://127.0.0.1:18092/api/v1/scenarios > /tmp/q-small-resp.json || {
+            echo "::error::建小场景失败"; cat /tmp/q-small-resp.json /tmp/quota-server.log; exit 1; }
+          SMALL=$(jq -r '.ID // .id' /tmp/q-small-resp.json)
+
+          curl -sf -X POST -H 'Content-Type: application/json' \
+               -d "{\"scenarioId\":\"$SMALL\",\"shards\":1}" http://127.0.0.1:18092/api/v1/runs > /tmp/q-small-run.out || {
+            echo "::error::小场景应该放行"; cat /tmp/q-small-run.out /tmp/quota-server.log; exit 1; }
+
+          CODE=$(curl -s -o /tmp/q-second.out -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+                 -d "{\"scenarioId\":\"$SMALL\",\"shards\":1}" http://127.0.0.1:18092/api/v1/runs)
+          echo "有执行在跑时的返回码=$CODE"; cat /tmp/q-second.out
+          test "$CODE" = "429" || { echo "::error::已经有 1 个在跑（上限 1）却没被拦下（$CODE）"; cat /tmp/quota-server.log; exit 1; }
+          grep -q 'K6P_MAX_ACTIVE_RUNS' /tmp/q-second.out || { echo "::error::429 提示里没有 active 上限"; exit 1; }
+
+          # 审计里要能查到是谁被挡了，不然事后没法解释「为什么不让我跑」
+          curl -sf http://127.0.0.1:18092/api/v1/audit > /tmp/q-audit.json || true
+          jq -r '.[]? | select(.Action=="run.quota_denied") | .Detail' /tmp/q-audit.json | head -n 2
+          grep -q 'run.quota_denied' /tmp/q-audit.json || {
+            echo "::error::审计里没有配额拒绝记录，事后无法解释为什么不让人跑"; exit 1; }
+

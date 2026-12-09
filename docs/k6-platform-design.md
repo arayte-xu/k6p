@@ -2095,3 +2095,118 @@ $ k6p run -f prod.json -requester eddie -approvers alice -ticket OPS-1
     但它必须走同一条人数校验，否则「只填一个」就成了绕过方式。
 54. **前端先拦一次，比让人撞 403 好。** 控制台里「填自己」和「填重复的人」都是当场提示，
     服务端仍然照查——前端提示是为了体验，服务端校验才是边界。
+
+---
+
+## 32. 配额：共享平台的第一个护栏
+
+### 32.1 问题：一次跑满，所有人的数据都不准
+
+共享压测平台最典型的翻车不是跑崩，是**互相污染**：四个人同时发起 500 VU，
+打的是同一套预发环境，谁的 p95 都被别人的流量抬高，于是四个人各自得出一个错误的结论，
+而且没人知道结论错在「邻居」。
+
+这不是权限问题，是测量精度问题。所以配额不该只在「怕被滥用」时才想起来，
+它是**让数字可信的前提**：先保证同时在跑的执行数有上限，才谈得上横向比较。
+
+### 32.2 三条闸门
+
+| 变量 | 含义 | 挡的是一类什么错误 |
+| --- | --- | --- |
+| `K6P_MAX_ACTIVE_RUNS` | 同时进行中的执行数 | 互相污染（本节的动机） |
+| `K6P_MAX_DAILY_RUNS` | 当天发起的执行数 | 拿平台当循环压测机，一天烧完预发环境 |
+| `K6P_MAX_VUS_PER_RUN` | 单次执行的总 VU | 一个人手滑把 `vus` 多打一个零 |
+
+**三个都默认 0＝不限。** 配额应该由部署方按机器容量显式打开，
+而不是我们替所有人决定「你们最多 200 VU」——默认拦人的工具没人会长期用，
+只会被 `K6P_MAX_*=0` 一把关掉，然后连本可以生效的那条也一起失效。
+
+### 32.3 实现
+
+`internal/quota` 是纯函数包，不认识 HTTP 也不认识数据库：
+
+```go
+type Limits struct {
+	MaxActive int
+	MaxDaily  int
+	MaxVUs    int
+}
+
+func FromEnv() Limits                      // 三个环境变量，非法值/负数一律回退到 0（不限）
+func (l Limits) Check(active, today, vus int) error  // 返回 *Exceeded 或 nil
+```
+
+`Exceeded.Error()` 直接写成**可执行的下一步**，因为它会原样返回给发起人：
+
+```
+当前已有 1 个执行在跑（上限 1），等一个跑完再发起；确需更高并发请调大 K6P_MAX_ACTIVE_RUNS
+今天已经发起 20 次执行（上限 20），明天再来；或调大 K6P_MAX_DAILY_RUNS
+这次要 16 个 VU，超过单次上限 8；改小 load 或调大 K6P_MAX_VUS_PER_RUN
+```
+
+接线三处：
+
+1. `api.Server` 在 `New()` 里 `quota: quota.FromEnv()`，与 policy 并列——配额和准入是同一层的事。
+2. `startRun` 在 `engine.BuildPlan` 之后、`store.CreateRun` 之前调用 `s.checkQuota(ctx, plan.TotalVUs)`，
+   越界就 `429 Too Many Requests` + 写一条 `run.quota_denied` 审计。
+3. `GET /api/v1/policy` 增加 `quota` 段（`active/maxActive/today/maxDaily/maxVUs`），
+   控制台首页据此显示「进行中 1/1 · 今日 1/50 · 单次 ≤ 8 VU」，超限的那条变橙色。
+
+用量从库里现算：`ListActiveRuns`（非终态的执行）+ `store.CountRunsSince(今天 0 点)`。
+**统计失败不拦人**：配额是保护，不是单点故障，数据库读不出来时宁可放行也不要全站停摆。
+
+### 32.4 为什么必须在 CreateRun 之前拦
+
+被配额挡下的请求**不该在库里留下一条记录**。留了会出现两种误导：
+
+- 「今日发起数」把自己也算进去，用户重试几次就把自己顶死在限额上；
+- 执行列表里多出一条 `failed`，看起来像「平台坏了」，实际是「平台不让你跑」——
+  两种情况要给的下一步完全不同（一个查日志，一个调 VU 或等一会儿）。
+
+所以顺序是：建计划（知道总 VU）→ 查配额 → 才落库。测试里专门断言了这一点：
+被 429 挡下之后 `CountRunsSince` 仍然是 0。
+
+### 32.5 实测
+
+`K6P_MAX_ACTIVE_RUNS=1 K6P_MAX_VUS_PER_RUN=8 K6P_MAX_DAILY_RUNS=50`，起在 `:18088`：
+
+```bash
+# 16 VU 的场景：超单次上限
+$ curl -s -w '%{http_code}' -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_e041...","shards":1}'
+429 {"error":"这次要 16 个 VU，超过单次上限 8；改小 load 或调大 K6P_MAX_VUS_PER_RUN"}
+
+# 2 VU 的场景：放行
+$ curl -s -w '%{http_code}' -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_83e3...","shards":1}'
+201 {"ID":"run_4fbe01a1ea7f71b2", ...}
+
+# 已经有 1 个在跑（上限 1），再来一个
+$ curl -s -w '%{http_code}' -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_83e3...","shards":1}'
+429 {"error":"当前已有 1 个执行在跑（上限 1），等一个跑完再发起；确需更高并发请调大 K6P_MAX_ACTIVE_RUNS"}
+
+$ curl -s localhost:18088/api/v1/policy | jq -c .quota
+{"active":1,"maxActive":1,"maxDaily":50,"maxVUs":8,"today":1}
+```
+
+审计里对应两条 `run.quota_denied`，`Detail` 就是上面那句人话。
+
+控制台首页（`docs/assets/ui-quota.png`）：配额卡里「进行中 1/1」是橙色的——
+不是报错，提前告诉人「下一次发起会被拒」，比让人撞一次 429 友好。
+
+### 32.6 边界
+
+- **CLI 本地模式不受配额管。** `k6p run` 不经过控制面，配额要的「当前几个在跑」在单机临时库里恒为 0，
+  拿它算只会给出假的安全感。CLI 的用途是「本机验证一个场景」，共享容量由控制面负责。
+- **配额不区分人。** 这是全局限流，不是多租户配额——按人/按项目计数需要引入租户身份，
+  现在的系统只有 `triggeredBy` 这个自填字符串，拿它当租户等于把限额交给调用方自己声明。
+- **不做排队。** 越界就拒，不自动排队等空位：排队会让「我按了发起」和「它什么时候开始跑」脱钩，
+  而压测的结论和「什么时候打的」强相关。
+
+### 32.7 踩坑
+
+55. **限流的返回值别用 403。** 403 是「你没有这个权限」，429 是「现在不行，等会儿可以」。
+    混用会让人去申请权限，而真正该做的是等 30 秒或者把 VU 改小。
+56. **默认值决定这个功能会不会被用。** 如果三条配额默认给个「合理上限」（比如 5 / 50 / 1000），
+    第一个被误伤的人就会把三个变量全设成 0，然后连本来有用的那条也消失。默认不限，文档写清怎么开。
+57. **先在计划之后、落库之前拦。** 一开始把检查放在 handler 最前面，结果拿不到 `plan.TotalVUs`
+    （单次 VU 是对模型求值出来的，不是 spec 里的字面量），只能检查前两条；
+    挪到 `BuildPlan` 之后才三条齐活——**校验点的位置本身就是需求的一部分**。

@@ -293,6 +293,17 @@ async function renderDash() {
   if (policy.apiAuth) guards.push(`<span class="tag pass">访问控制</span>`);
   if (policy.agentAuth) guards.push(`<span class="tag pass">Agent 令牌</span>`);
 
+  // 配额：只显示开了的那几条。超了用橙色标签，让人知道下一次发起会被 429。
+  const q = policy.quota || {};
+  const quotaItems = [];
+  if (q.maxActive) {
+    quotaItems.push(`<span class="tag ${q.active >= q.maxActive ? 'doubtful' : 'pass'}">进行中 ${q.active}/${q.maxActive}</span>`);
+  }
+  if (q.maxDaily) {
+    quotaItems.push(`<span class="tag ${q.today >= q.maxDaily ? 'doubtful' : 'pass'}">今日 ${q.today}/${q.maxDaily}</span>`);
+  }
+  if (q.maxVUs) quotaItems.push(`<span class="tag pass">单次 ≤ ${q.maxVUs} VU</span>`);
+
   app.innerHTML = `
     <div class="grid cols-4" style="margin-bottom:16px">
       <div class="card"><h3>场景</h3><div class="kpi">${fmt(stats.scenarios)}</div></div>
@@ -301,6 +312,7 @@ async function renderDash() {
       <div class="card"><h3>正在运行</h3><div class="kpi">${fmt(stats.activeRuns)}</div></div>
     </div>
     ${guards.length ? `<div class="card"><h3>安全策略</h3><div class="row">${guards.join('')}</div></div>` : ''}
+    ${quotaItems.length ? `<div class="card"><h3>配额</h3><div class="row">${quotaItems.join('')}<span class="muted">超限时发起会被直接拒绝（HTTP 429），不会留下失败记录</span></div></div>` : ''}
 
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:8px">

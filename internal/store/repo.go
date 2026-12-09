@@ -495,6 +495,17 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]Audit, error) {
 	return out, rows.Err()
 }
 
+// CountRunsSince 统计 since 之后创建的执行数（配额用「今天第几次」）。
+func (s *Store) CountRunsSince(ctx context.Context, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM test_run WHERE created_at >= ?`, since.UTC().Format(time.RFC3339Nano)).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count runs since: %w", err)
+	}
+	return n, nil
+}
+
 // Stats 返回首页需要的几个计数。
 func (s *Store) Stats(ctx context.Context) (map[string]int, error) {
 	out := map[string]int{}

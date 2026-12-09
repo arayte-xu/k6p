@@ -13,6 +13,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/preflight"
+	"github.com/arayte-xu/k6p/internal/quota"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -408,6 +409,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	}, requester); err != nil {
 		s.audit(r, "run.denied", req.ScenarioID, err.Error())
 		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+
+	// 配额：同时进行中的执行数、当天次数、单次 VU。放在建 run 之前，
+	// 被挡下的请求不该在库里留下一条 failed 记录——那不是执行失败，是没开始。
+	if err := s.checkQuota(r.Context(), plan.TotalVUs); err != nil {
+		s.audit(r, "run.quota_denied", req.ScenarioID, err.Error())
+		writeErr(w, http.StatusTooManyRequests, err.Error())
 		return
 	}
 
@@ -813,6 +822,34 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+// checkQuota 统计当前用量并交给 quota.Limits 判定。
+// 统计失败不拦人：配额是保护，不是单点故障——数据库读不出来时宁可放行也不要全站停摆。
+func (s *Server) checkQuota(ctx context.Context, vus int) error {
+	if s.quota == (quota.Limits{}) {
+		return nil
+	}
+	active, _ := s.store.ListActiveRuns(ctx)
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	todayRuns, _ := s.store.CountRunsSince(ctx, today)
+	return s.quota.Check(len(active), todayRuns, vus)
+}
+
+// quotaSnapshot 给前端一份「当前用量 + 上限」。上限为 0 表示不限。
+func (s *Server) quotaSnapshot(ctx context.Context) map[string]any {
+	active, _ := s.store.ListActiveRuns(ctx)
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	todayRuns, _ := s.store.CountRunsSince(ctx, today)
+	return map[string]any{
+		"active":    len(active),
+		"maxActive": s.quota.MaxActive,
+		"today":     todayRuns,
+		"maxDaily":  s.quota.MaxDaily,
+		"maxVUs":    s.quota.MaxVUs,
+	}
+}
+
 // getPolicy 把当前生效的准入策略告诉前端，方便在界面上提示「生产保护已开启」。
 func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -820,8 +857,10 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		"prodGuardActive": len(s.policy.ProdHosts) > 0,
 		// 前端据此提示「还需要几个审批人」，别让人填一个就被拒。
 		"prodApprovals": s.policy.ProdApprovals,
-		"apiAuth":       s.apiToken != "",
-		"agentAuth":     s.agentTok != "",
+		// 配额现状给首页显示「进行中 1/4 · 今日 3/20」。
+		"quota":     s.quotaSnapshot(r.Context()),
+		"apiAuth":   s.apiToken != "",
+		"agentAuth": s.agentTok != "",
 	})
 }
 

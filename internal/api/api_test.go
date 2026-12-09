@@ -2,12 +2,14 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/store"
@@ -411,5 +413,75 @@ func TestProdRunNeedsTwoDistinctApprovers(t *testing.T) {
 	})
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("重复审批人 status = %d body = %s", rec.Code, rec.Body.String())
+	}
+}
+func TestQuotaBlocksStart(t *testing.T) {
+	t.Setenv("K6P_MAX_ACTIVE_RUNS", "1")
+	t.Setenv("K6P_MAX_VUS_PER_RUN", "2")
+	t.Setenv("K6P_MAX_DAILY_RUNS", "")
+
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "quota.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	h := New(st, engine.New(st, "", dir, 2), "test", "0.54.0", nil).Handler()
+
+	// 单次 VU 超限：5 > 2，必须 429，而且不许在库里留下一条「失败的执行」。
+	specBig := strings.Replace(sampleSpec, `"vus": 1`, `"vus": 5`, 1)
+	rec := do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "大压测", "spec": json.RawMessage(specBig),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create big scenario = %d: %s", rec.Code, rec.Body.String())
+	}
+	var big store.Scenario
+	_ = json.Unmarshal(rec.Body.Bytes(), &big)
+
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{"scenarioId": big.ID, "shards": 1})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "K6P_MAX_VUS_PER_RUN") {
+		t.Fatalf("超 VU status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	if n, _ := st.CountRunsSince(context.Background(), time.Now().Add(-time.Hour)); n != 0 {
+		t.Fatalf("被配额挡下的请求不该落库，当前 %d 条", n)
+	}
+
+	// 同时在跑 1 个（上限 1），再发起必须被挡。
+	rec = do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "小压测", "spec": json.RawMessage(sampleSpec),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create small scenario = %d: %s", rec.Code, rec.Body.String())
+	}
+	var small store.Scenario
+	_ = json.Unmarshal(rec.Body.Bytes(), &small)
+	if err := st.CreateRun(context.Background(), &store.Run{ID: "run_quota_1", ScenarioID: small.ID, Status: "running"}); err != nil {
+		t.Fatalf("seed active run: %v", err)
+	}
+
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{"scenarioId": small.ID, "shards": 1})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "K6P_MAX_ACTIVE_RUNS") {
+		t.Fatalf("超并发 status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// /api/v1/policy 要把现状和上限都给出去，前端才能显示「进行中 1/1 · 今日 1/不限」。
+	rec = do(t, h, http.MethodGet, "/api/v1/policy", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("policy status = %d", rec.Code)
+	}
+	var pol struct {
+		Quota struct {
+			Active    int `json:"active"`
+			MaxActive int `json:"maxActive"`
+			Today     int `json:"today"`
+			MaxVUs    int `json:"maxVUs"`
+		} `json:"quota"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pol); err != nil {
+		t.Fatalf("decode policy: %v", err)
+	}
+	if pol.Quota.Active != 1 || pol.Quota.MaxActive != 1 || pol.Quota.Today != 1 || pol.Quota.MaxVUs != 2 {
+		t.Fatalf("policy quota = %+v", pol.Quota)
 	}
 }

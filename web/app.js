@@ -676,12 +676,28 @@ async function startRunDialog(scenarioId) {
     p.startsWith('*.') ? host.endsWith(p.slice(1)) || host === p.slice(2) : host === p
   ));
   if (isProd || /(^|\\.)prod(\\.|$)|-prod\\./.test(host)) {
-    if (!confirm(`目标 ${host} 看起来是生产环境。继续需要审批记录，是否继续？`)) return;
-    const by = prompt('审批人：', '');
-    if (!by) return;
+    const need = policy.prodApprovals || 2;
+    if (!confirm(`目标 ${host} 看起来是生产环境。压生产需要 ${need} 位审批人复核，发起人不能给自己批。是否继续？`)) return;
+    const me = prompt('你是（发起人）：', '');
+    if (!me) return;
+    const list = [];
+    for (let i = 0; i < need; i++) {
+      const by = prompt(`第 ${i + 1} 位审批人：`, '');
+      if (!by) return;
+      if (by.trim().toLowerCase() === me.trim().toLowerCase()) {
+        toast(`${by.trim()} 是发起人本人，不能给自己审批`, true);
+        return;
+      }
+      if (list.some(x => x.toLowerCase() === by.trim().toLowerCase())) {
+        toast(`${by.trim()} 已经批过了，需要 ${need} 位不同的人`, true);
+        return;
+      }
+      list.push(by.trim());
+    }
     const ticket = prompt('工单号：', '');
     if (!ticket) return;
-    body.approvedBy = by.trim();
+    body.triggeredBy = me.trim();
+    body.approvers = list;
     body.ticket = ticket.trim();
   }
 

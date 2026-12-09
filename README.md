@@ -46,7 +46,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | CLI + CI 门禁 | ✅ | `k6p validate / compile / run`，按阈值决定退出码 |
 | AI | ✅ | TestSpec 生成（编译校验 + 一次重试）、报告解读（不参与判定） |
 | 访问控制 | ✅ | `K6P_API_TOKEN` / `K6P_AGENT_TOKEN`，未配置即关闭 |
-| 生产目标准入 | ✅ | 命中 `K6P_PROD_HOSTS` 时需 `allowProdTest` + 审批人 + 工单，CLI 同样受限 |
+| 生产目标准入 | ✅ | 命中 `K6P_PROD_HOSTS` 时需 `allowProdTest` + **两位不同审批人** + 工单，发起人不能自审，CLI 同样受限 |
 | Webhook 通知 | ✅ | 执行结束推飞书 / 钉钉 / 企业微信 / 自定义 JSON |
 | 服务端观测 | ✅ | 压测期间按间隔拉 Prometheus，结果随 run 落库，与客户端 p95 做相关性归因 |
 | 目标地址守卫 | ✅ | 元数据地址 / 链路本地 / 非 local 回环，建场景与发起两处都拦 |
@@ -147,13 +147,37 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_API_TOKEN` | 控制面 `/api/*` 的 Bearer Token，控制台首次 401 后会提示输入 |
 | `K6P_AGENT_TOKEN` | Agent 注册与任务调用的共享令牌，与控制面令牌分开 |
 | `K6P_PROD_HOSTS` | 生产域名清单，逗号分隔，支持 `*.corp.example.com` 通配 |
+| `K6P_PROD_APPROVALS` | 生产压测需要的审批人数，默认 2（双人复核） |
 | `K6P_WEBHOOK_URL` / `K6P_WEBHOOK_FORMAT` | 执行结束通知，格式 `feishu` / `dingtalk` / `wecom` / 留空为 `{"text":...}` |
 | `K6P_PUBLIC_URL` | 通知里的详情链接前缀，例如 `https://k6p.internal` |
 | `K6P_SECRET_<名字>` / `K6P_SECRETS_FILE` | 签名密钥：前者一个变量一把，后者指向 `{"名字": "值"}` 的 JSON 文件 |
 
 生产准入的判定顺序是**目标 → 清单 → 声明 → 审批**：目标 host 命中清单但 spec 里没有
-`"allowProdTest": true`，直接 403；声明了但 `approvedBy` 与 `ticket` 缺一个，仍然 403；
-两次拒绝都会写进审计。CLI 用的是同一份规则（`-approved-by` / `-ticket`），绕不过去。
+`"allowProdTest": true`，直接 403；声明了但审批信息不全，仍然 403；两次拒绝都会写进审计。
+
+审批是**双人复核**，不是一个人签字：
+
+```json
+{
+  "scenarioId": "scn_...",
+  "triggeredBy": "eddie",
+  "approvers": ["alice", "bob"],
+  "ticket": "OPS-1234",
+  "reason": "大促前容量验证"
+}
+```
+
+三条硬规则（`internal/policy`，有单测）：
+
+1. **至少两位不同的人。** 同一个人写两遍、大小写不同地写两遍，都只算一位——
+   报错会直接说「需要 2 位不同的审批人，当前只有 1 位（alice）」。
+2. **发起人不能给自己批。** `triggeredBy` 出现在审批人里就拒，这是这条规则的全部意义。
+3. **人数可调，但只能往严里调。** `K6P_PROD_APPROVALS` 默认 2；设成 1 等于关掉双人复核，
+   属于自己给自己开的例外，写进变更记录。
+
+CLI 用同一份规则：`k6p run -f spec.json -requester eddie -approvers alice,bob -ticket OPS-1234`，
+少一位就 403，绕不过去。控制台发起生产目标时会依次问「你是哪位」和「两位审批人」，
+发起人填自己会当场被拦下。
 
 在清单之前还有一层**目标地址守卫**，不需要配置就生效：云元数据地址（`169.254.169.254`、
 `100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal` 等）、整个链路本地网段
@@ -583,7 +607,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，30 章）](docs/k6-platform-design.md)
+- [设计方案（完整，31 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

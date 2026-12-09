@@ -351,9 +351,11 @@ type startRunRequest struct {
 	BaseURL     string `json:"baseUrl"`
 	TriggeredBy string `json:"triggeredBy"`
 	// 生产目标的审批凭据，只在目标命中生产清单时才需要。
-	ApprovedBy string `json:"approvedBy"`
-	Ticket     string `json:"ticket"`
-	Reason     string `json:"reason"`
+	// 默认要两位不同的人（K6P_PROD_APPROVALS 可调），且发起人不能给自己批。
+	Approvers  []string `json:"approvers"`
+	ApprovedBy string   `json:"approvedBy"`
+	Ticket     string   `json:"ticket"`
+	Reason     string   `json:"reason"`
 }
 
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
@@ -396,12 +398,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 生产准入：命中 K6P_PROD_HOSTS 时，必须 spec.allowProdTest + 审批信息双到。
+	// 生产准入：命中 K6P_PROD_HOSTS 时，必须 spec.allowProdTest + 双人审批同时到。
+	requester := defaultStr(req.TriggeredBy, "ui")
 	if err := s.policy.CheckTarget(&spec, &policy.Approval{
+		Approvers:  req.Approvers,
 		ApprovedBy: req.ApprovedBy,
 		Ticket:     req.Ticket,
 		Reason:     req.Reason,
-	}); err != nil {
+	}, requester); err != nil {
 		s.audit(r, "run.denied", req.ScenarioID, err.Error())
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
@@ -415,7 +419,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		Env:          spec.Target.Env,
 		PlannedVUs:   plan.TotalVUs,
 		PlannedRPS:   plan.TotalRPS,
-		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
+		TriggeredBy:  requester,
 	}
 	if err := s.store.CreateRun(r.Context(), run); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -433,8 +437,9 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", sc.ID, shards))
-	if req.ApprovedBy != "" {
-		s.audit(r, "run.approved", run.ID, fmt.Sprintf("by=%s ticket=%s", req.ApprovedBy, req.Ticket))
+	if names := (&policy.Approval{Approvers: req.Approvers, ApprovedBy: req.ApprovedBy}).Names(); len(names) > 0 {
+		s.audit(r, "run.approved", run.ID,
+			fmt.Sprintf("approvers=%s ticket=%s requester=%s", strings.Join(names, ","), req.Ticket, requester))
 	}
 	writeJSON(w, http.StatusCreated, run)
 }
@@ -813,8 +818,10 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"prodHosts":       s.policy.ProdHosts,
 		"prodGuardActive": len(s.policy.ProdHosts) > 0,
-		"apiAuth":         s.apiToken != "",
-		"agentAuth":       s.agentTok != "",
+		// 前端据此提示「还需要几个审批人」，别让人填一个就被拒。
+		"prodApprovals": s.policy.ProdApprovals,
+		"apiAuth":       s.apiToken != "",
+		"agentAuth":     s.agentTok != "",
 	})
 }
 

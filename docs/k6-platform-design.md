@@ -2013,3 +2013,85 @@ $ curl -s localhost:18088/api/v1/runs/$RUN/report | jq '{conclusion,headline,est
     比在文档里写一句「这是估算」有用得多。
 51. **补缺逻辑不能有机会覆盖真数据。** `len(summaries)==0` 这个条件是整个特性的安全阀：
     少一个 `==0`，一次正常的执行也可能被采样数据污染（例如摘要刚写一半）。
+
+## 31. 双人复核：一个人不该能压生产
+
+### 31.1 问题：单人审批等于没审批
+
+生产准入早就有三层：域名清单、`allowProdTest` 声明、审批人 + 工单。三层看着齐了，但有一个洞：
+
+**同一个人可以是发起人，也可以是审批人。**
+
+```json
+{ "triggeredBy": "eddie", "approvedBy": "eddie", "ticket": "OPS-1" }
+```
+
+这段请求会被放行，审计里还留下一条漂亮的 `run.approved`。可它只有一个签字——
+而「审批」这个动作的全部意义，是让另一个人的判断进入决策。一个人按下去就放过，
+那不是审批，是填空。
+
+### 31.2 规则
+
+`internal/policy` 现在按三条判：
+
+1. **至少 N 位不同的审批人**，N = `K6P_PROD_APPROVALS`，默认 2。
+   `Approval.Names()` 负责去重，比较时忽略大小写和首尾空格——
+   `["alice", "Alice", " alice "]` 只有一位，报错会直接说「当前只有 1 位（alice）」。
+2. **发起人不能出现在审批人里**（大小写不敏感）。命中就报
+   「发起人 alice 不能给自己审批，需要另外 2 位审批人」。
+3. **工单号仍然必填**，和人数是两个独立维度：工单回答「为什么压」，人回答「谁说可以压」。
+
+`ApprovedBy` 字段保留，语义是「单元素审批人列表」，老调用方不会 500，
+但只写一个人照样会被人数规则拦下——兼容字段不能变成后门。
+
+### 31.3 实现
+
+- `policy.Approval` 增 `Approvers []string` + `Names()`；`Policy` 增 `ProdApprovals`；
+  `CheckTarget(spec, ap, requester)` 多一个发起人参数（空字符串表示不检查自审，人数照查）。
+- API：`POST /api/v1/runs` 的 body 增 `approvers`，`triggeredBy` 现在既进 `run.TriggeredBy`
+  也作为 requester 参与自审判断；审计写 `approvers=alice,bob ticket=OPS-1 requester=carol`。
+- `GET /api/v1/policy` 多返回 `prodApprovals`，前端据此知道该问几个人，而不是问一个再被拒。
+- CLI：`-approvers alice,bob`（逗号分隔）、`-requester`；`-approved-by` 换成 `-approvers`，
+  保持「命令行不能说一套做一套」。
+- 控制台：发起生产目标时依次问「你是（发起人）」→「第 1 位审批人」→「第 2 位审批人」→ 工单，
+  填自己或重复的人当场 `toast` 拦下，不用等服务端 403。
+
+### 31.4 为什么不只是「多填一个名字」
+
+人数只是表象，真正要防的是**串通式自审**：同一个人用两个账号、或者拿同事账号代填。
+这一层挡不住这两种情况，能挡的是「顺手就把自己写进去」。所以设计上做了两个选择：
+
+- **不引入审批流引擎。** 没有待办、没有状态机，审批信息随发起请求一起提交，
+  只做准入判定 + 审计留痕。压测不是发布，为它引入一套审批流是把成本转移到正确的地方之外。
+- **拒绝理由必须可执行。** 「审批人不足」是废话；「需要 2 位不同的审批人，当前只有 1 位（alice）」
+  才是让人知道下一步该找谁。审计里同时留 requester，事后能追到是谁发起的。
+
+### 31.5 实测
+
+```bash
+# 一个人批
+$ curl -s -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_x","approvers":["alice"],"ticket":"OPS-1"}'
+{"error":"target resolves to a production host: api.prod.local-test；生产压测需要 2 位不同的审批人，当前只有 1 位（alice）"}
+
+# 自己批自己
+$ curl -s -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_x","triggeredBy":"alice","approvers":["alice","bob"],"ticket":"OPS-1"}'
+{"error":"...；发起人 alice 不能给自己审批，需要另外 2 位审批人"}
+
+# 两个人，其中一个写了两遍
+$ curl -s -X POST localhost:18088/api/v1/runs -d '{"scenarioId":"scn_x","approvers":["alice","ALICE"],"ticket":"OPS-1"}'
+{"error":"...；生产压测需要 2 位不同的审批人，当前只有 1 位（alice）"}
+
+# CLI 同规则
+$ k6p run -f prod.json -requester eddie -approvers alice -ticket OPS-1
+发起失败: target resolves to a production host: ... 需要 2 位不同的审批人
+```
+
+### 31.6 踩坑
+
+52. **「字段填了」和「规则生效了」是两件事。** 准入检查写着 `ApprovedBy == ""` 就拒，
+    看起来完备，实际上把「谁批的」和「谁发起的」当成了两个无关字段。
+    任何审批类逻辑都要显式回答一句：**同一个人能不能同时扮演这两个角色**。
+53. **兼容字段最容易变成后门。** 保留 `approvedBy` 是为了不让老调用方 500，
+    但它必须走同一条人数校验，否则「只填一个」就成了绕过方式。
+54. **前端先拦一次，比让人撞 403 好。** 控制台里「填自己」和「填重复的人」都是当场提示，
+    服务端仍然照查——前端提示是为了体验，服务端校验才是边界。

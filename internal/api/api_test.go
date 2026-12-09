@@ -354,3 +354,62 @@ func TestTemplatesAPI(t *testing.T) {
 		t.Errorf("unknown template: code=%d, want 404", rec.Code)
 	}
 }
+
+func TestProdRunNeedsTwoDistinctApprovers(t *testing.T) {
+	t.Setenv("K6P_PROD_HOSTS", "api.prod.example.com")
+	h := newTestServer(t)
+
+	// 场景允许压生产，但审批在发起时才检查。
+	spec := strings.Replace(sampleSpec, `"baseUrl": "http://127.0.0.1:9"`,
+		`"baseUrl": "https://api.prod.example.com"`, 1)
+	spec = strings.Replace(spec, `"env": "local"`, `"env": "prod"`, 1)
+	spec = strings.Replace(spec, "{", `{"allowProdTest": true,`, 1)
+	if !strings.Contains(spec, "api.prod.example.com") || !strings.Contains(spec, `"env": "prod"`) {
+		t.Fatalf("测试用的 spec 替换失败：%s", spec)
+	}
+	rec := do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "生产场景",
+		"spec": json.RawMessage(spec),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created store.Scenario
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// 一位审批人：不够。
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{
+		"scenarioId": created.ID,
+		"shards":     1,
+		"approvers":  []string{"alice"},
+		"ticket":     "OPS-1",
+	})
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "2 位不同的审批人") {
+		t.Fatalf("单人审批 status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// 两个人，但其中一个是发起人：自己批自己不算。
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{
+		"scenarioId":  created.ID,
+		"shards":      1,
+		"triggeredBy": "alice",
+		"approvers":   []string{"alice", "bob"},
+		"ticket":      "OPS-1",
+	})
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "不能给自己审批") {
+		t.Fatalf("自审 status = %d body = %s", rec.Code, rec.Body.String())
+	}
+
+	// 同一个人写两遍也不算两个人。
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{
+		"scenarioId": created.ID,
+		"shards":     1,
+		"approvers":  []string{"alice", "ALICE"},
+		"ticket":     "OPS-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("重复审批人 status = %d body = %s", rec.Code, rec.Body.String())
+	}
+}

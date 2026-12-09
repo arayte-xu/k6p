@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -19,13 +20,47 @@ import (
 type Policy struct {
 	// ProdHosts 是生产域名清单，支持精确域名和 *.example.com 通配后缀。
 	ProdHosts []string
+
+	// ProdApprovals 是生产压测需要的审批人数（双人复核），默认 2。
+	// 压生产是不可逆的外部影响，一个人按下去就该有人复核——这不是流程洁癖。
+	ProdApprovals int
 }
 
 // Approval 是一次生产压测的审批凭据。
+//
+// 双人复核：Approvers 里要有足够多**不同的人**，且发起人不能给自己批。
+// ApprovedBy 保留是为了兼容老调用方（它等价于 Approvers 里只有一个人）。
 type Approval struct {
-	ApprovedBy string `json:"approvedBy,omitempty"`
-	Ticket     string `json:"ticket,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	Approvers  []string `json:"approvers,omitempty"`
+	ApprovedBy string   `json:"approvedBy,omitempty"`
+	Ticket     string   `json:"ticket,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+}
+
+// Names 返回去重后的审批人列表。同一个人写两遍不算两个人。
+func (a *Approval) Names() []string {
+	if a == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(a.Approvers)+1)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		key := strings.ToLower(s)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	for _, n := range a.Approvers {
+		add(n)
+	}
+	add(a.ApprovedBy)
+	return out
 }
 
 // ErrProdNotAllowed 表示目标命中生产域名但缺少授权。
@@ -33,7 +68,21 @@ var ErrProdNotAllowed = errors.New("target resolves to a production host")
 
 // FromEnv 从 K6P_PROD_HOSTS 读取生产域名清单（逗号分隔）。
 func FromEnv() *Policy {
-	return &Policy{ProdHosts: splitList(os.Getenv("K6P_PROD_HOSTS"))}
+	n := 2
+	if v := strings.TrimSpace(os.Getenv("K6P_PROD_APPROVALS")); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			n = parsed
+		}
+	}
+	return &Policy{ProdHosts: splitList(os.Getenv("K6P_PROD_HOSTS")), ProdApprovals: n}
+}
+
+// requiredApprovals 返回生效的审批人数，未配置时按 2 人。
+func (p *Policy) requiredApprovals() int {
+	if p == nil || p.ProdApprovals <= 0 {
+		return 2
+	}
+	return p.ProdApprovals
 }
 
 func splitList(s string) []string {
@@ -110,8 +159,11 @@ func HostOfURL(raw string) string {
 //  1. 目标不在生产清单里 —— 放行。
 //  2. 在生产清单里，但 spec.allowProdTest 为 false —— 拒绝。
 //  3. 在生产清单里且已声明允许，但审批信息不全 —— 拒绝。
-//  4. 其余放行。
-func (p *Policy) CheckTarget(spec *model.Spec, ap *Approval) error {
+//  4. 审批人不足 p.requiredApprovals() 人，或发起人给自己批了 —— 拒绝。
+//  5. 其余放行。
+//
+// requester 是发起人（可以是空字符串：CLI 没填时不参与自审检查，但人数仍然照查）。
+func (p *Policy) CheckTarget(spec *model.Spec, ap *Approval, requester string) error {
 	if spec == nil {
 		return errors.New("spec is required")
 	}
@@ -129,8 +181,26 @@ func (p *Policy) CheckTarget(spec *model.Spec, ap *Approval) error {
 	if !spec.AllowProdTest {
 		return fmt.Errorf("%w: %s；如确需在生产施压，请在 spec 中设置 allowProdTest=true 并附带审批信息", ErrProdNotAllowed, host)
 	}
-	if ap == nil || strings.TrimSpace(ap.ApprovedBy) == "" || strings.TrimSpace(ap.Ticket) == "" {
-		return fmt.Errorf("%w: %s；allowProdTest 已开启，但缺少 approvedBy 与 ticket", ErrProdNotAllowed, host)
+	if ap == nil || strings.TrimSpace(ap.Ticket) == "" {
+		return fmt.Errorf("%w: %s；allowProdTest 已开启，但缺少审批人与 ticket", ErrProdNotAllowed, host)
+	}
+	need := p.requiredApprovals()
+	names := ap.Names()
+	if len(names) == 0 {
+		return fmt.Errorf("%w: %s；allowProdTest 已开启，但没有审批人", ErrProdNotAllowed, host)
+	}
+	// 双人复核：自己批自己等于没批。
+	if r := strings.TrimSpace(requester); r != "" {
+		for _, n := range names {
+			if strings.EqualFold(strings.TrimSpace(n), r) {
+				return fmt.Errorf("%w: %s；发起人 %s 不能给自己审批，需要另外 %d 位审批人",
+					ErrProdNotAllowed, host, r, need)
+			}
+		}
+	}
+	if len(names) < need {
+		return fmt.Errorf("%w: %s；生产压测需要 %d 位不同的审批人，当前只有 %d 位（%s）",
+			ErrProdNotAllowed, host, need, len(names), strings.Join(names, ", "))
 	}
 	return nil
 }

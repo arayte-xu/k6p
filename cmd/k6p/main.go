@@ -90,6 +90,17 @@ run 选项:
 `)
 }
 
+// splitCSV 把 -approvers a,b 这样的逗号列表拆开，去掉空项。
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func loadSpec(path string) (*model.Spec, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -296,8 +307,9 @@ func cmdRun(args []string) int {
 	timeout := fs.Duration("timeout", 30*time.Minute, "整体超时")
 	keep := fs.Bool("keep", false, "保留工作目录")
 	k6Bin := fs.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
-	approvedBy := fs.String("approved-by", "", "生产压测审批人（目标命中 K6P_PROD_HOSTS 时必填）")
+	approvers := fs.String("approvers", "", "生产压测审批人，逗号分隔；默认要两位不同的人（目标命中 K6P_PROD_HOSTS 时必填）")
 	ticket := fs.String("ticket", "", "生产压测工单号（同上）")
+	requester := fs.String("requester", "", "发起人（生产压测时用于挡住「自己批自己」，留空则不检查）")
 	htmlOut := fs.String("html", "", "额外输出一份离线 HTML 报告到该路径（CI 存档用）")
 	_ = fs.Parse(args)
 
@@ -337,7 +349,11 @@ func cmdRun(args []string) int {
 		return 2
 	}
 	// 和生产环境同一套准入规则：CLI 不能绕过生产门禁。
-	if err := policy.FromEnv().CheckTarget(spec, &policy.Approval{ApprovedBy: *approvedBy, Ticket: *ticket}); err != nil {
+	pol := policy.FromEnv()
+	if err := pol.CheckTarget(spec, &policy.Approval{
+		Approvers: splitCSV(*approvers),
+		Ticket:    *ticket,
+	}, *requester); err != nil {
 		fmt.Fprintln(os.Stderr, "拒绝执行:", err)
 		return 2
 	}

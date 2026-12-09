@@ -99,6 +99,33 @@ function statusTag(s) {
   return `<span class="tag ${map[s] || ''}">${esc(s || '-')}</span>`;
 }
 
+// 空跑结果：重点是「每个步骤有没有被真的请求到」和 k6 的报错。
+function dryrunHTML(res) {
+  const okTag = res.ok ? '<span class="tag pass">跑得起来</span>' : '<span class="tag fail">跑不起来</span>';
+  const rows = (res.steps || []).map(s => `
+    <tr>
+      <td>${s.hits > 0 ? '<span class="tag pass">走到</span>' : '<span class="tag fail">没走到</span>'}</td>
+      <td class="mono">${esc(s.id)}</td>
+      <td class="mono" style="font-size:12px">${esc(s.path)}</td>
+      <td class="num">${fmt(s.hits)}</td>
+      <td class="mono" style="font-size:12px">${esc(s.sample || '-')}</td>
+    </tr>`).join('');
+  const notes = (res.notes || []).map(n => `<div class="muted" style="font-size:12px;margin-top:4px">注意：${esc(n)}</div>`).join('');
+  const stderr = res.stderr ? `
+    <div class="muted" style="font-size:12px;margin-top:10px">k6 输出（末尾）</div>
+    <pre class="mono" style="font-size:12px;white-space:pre-wrap;max-height:220px;overflow:auto">${esc(res.stderr)}</pre>` : '';
+  return `<div class="card" style="margin-top:16px">
+    <h3>空跑一遍 ${okTag}
+      <span class="muted" style="font-size:12px">${res.elapsedMs}ms · k6 退出码 ${res.exitCode}</span></h3>
+    <div class="muted" style="font-size:12px;margin-bottom:8px">打的是本地假目标，不碰真实服务；用来验证脚本能跑通，不代表性能。</div>
+    <table>
+      <thead><tr><th>结果</th><th>步骤</th><th>路径</th><th>次数</th><th>实际请求</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5" class="muted">没有步骤</td></tr>`}</tbody>
+    </table>
+    ${notes}${stderr}
+  </div>`;
+}
+
 function conclusionText(c) {
   return { pass: '达标', fail: '未达标', doubtful: '结论存疑' }[c] || (c || '-');
 }
@@ -410,6 +437,7 @@ async function renderScenarioEditor(id) {
         <div class="row">
           <button class="btn" id="validate">校验</button>
           <button class="btn" id="preflight-btn">跑前预检</button>
+          <button class="btn" id="dryrun-btn">空跑一遍</button>
           <button class="btn primary" id="save">保存</button>
           ${scenario ? `<button class="btn" id="compile">看编译产物</button>` : ''}
           ${scenario ? `<button class="btn danger" id="del">删除</button>` : ''}
@@ -492,6 +520,23 @@ async function renderScenarioEditor(id) {
       box.innerHTML = preflightHTML(res);
     } catch (e) {
       box.innerHTML = `<div class="card" style="margin-top:16px"><span class="tag fail">预检没跑成</span> ${esc(e.message)}</div>`;
+    }
+  };
+
+  // 空跑：对着内置假目标跑几次迭代，只验证「脚本跑得起来」。
+  // 它和预检是两件事：预检问「目标通不通」，空跑问「脚本对不对」。
+  document.getElementById('dryrun-btn').onclick = async () => {
+    const box = document.getElementById('preflight');
+    box.innerHTML = `<div class="card muted" style="margin-top:16px">正在空跑：起一个本地假目标，跑 3 次迭代…</div>`;
+    try {
+      const body = readForm();
+      const res = await api('/api/v1/dryrun', {
+        method: 'POST',
+        body: JSON.stringify({ spec: body.spec, iterations: 3 }),
+      });
+      box.innerHTML = dryrunHTML(res);
+    } catch (e) {
+      box.innerHTML = `<div class="card" style="margin-top:16px"><span class="tag fail">空跑没能开始</span> ${esc(e.message)}</div>`;
     }
   };
 

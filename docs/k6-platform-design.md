@@ -1601,9 +1601,9 @@ CI 里可以先 preflight 再 run，前者失败时就别浪费后者的几分�
 e2e 在起完静态站点之后、真正压测之前插了一步：
 
 ```yaml
-./bin/k6p preflight -f docs/examples/local-smoke.json -json | tee /tmp/preflight.json
-grep -q '"verdict":"pass"' /tmp/preflight.json
-grep -q '"name":"probe GET /","level":"pass"' /tmp/preflight.json
+./bin/k6p preflight -f docs/examples/local-smoke.json -json > /tmp/preflight.json
+jq -r .verdict /tmp/preflight.json | grep -qx pass
+jq -r '.checks[] | select(.name == "probe GET /") | .level' /tmp/preflight.json | grep -qx pass
 ```
 
 这条用例的价值不在「又跑了一次 GET /」，而在于：如果哪天预检自己坏了（比如把 200 读成失败），
@@ -1618,3 +1618,129 @@ CI 会立刻红，而不是等某个用户发现按钮没反应。
     但那等于把预检变成了压测：用户点一下按钮，生产上就多了一波流量。
 39. **警告要能忽略，否则等于没有警告。** 「没有注册的压测机」在 CLI 场景永远成立，
     如果照发不误，用户很快就会学会无视所有 warn。给不成立的环境关掉它，比写得委婉更有用。
+
+
+## 27. 空跑（dryrun）
+
+### 27.1 预检盖不住的那一块
+
+预检回答「目标通不通」，但它**从不加载生成的脚本**。而编译器的职责只是拼字符串：checks 的
+条件表达式、路径里的 `${变量}`、`handleSummary` 里的取值，全部原样嵌进去，编译器不做语法检查。
+
+于是有一整类失败只在运行时出现，而且出现得最晚——线上第 0 秒：
+
+```
+time="..." level=error msg="could not load JS test 'script.js': Line 41:38 Unexpected token )"
+```
+
+为了让这种错误提前到「点发起之前」，需要一个用真 k6 加载真脚本、但不打真实目标的动作。
+这就是空跑：**进程内假目标 + 真 k6 + 1 VU × 3 次迭代**。
+
+### 27.2 假目标为什么给全字段
+
+`httptest` 起一个 handler，任何路径都回：
+
+```json
+{"ok":true,"id":"1","token":"dry-run-token","data":[]}
+```
+
+`id` 不是为了好看。路径 `/orders/${id}` 的提取链一旦取空，脚本会请求 `/orders/undefined`——
+在真实环境里这往往返回 404 而不是报错，于是压测「跑完了」，报告里全是 4xx。假目标把
+`id` / `token` 都给上，提取链才有机会跑到正确分支；`data: []` 是给「取列表第一项」的
+场景留的（取不到就暴露出来，比假装成功好）。
+
+同时 `recorder` 用 mutex 记 `[method, path]`，这是后面「哪个步骤真的被走到了」的唯一依据。
+
+### 27.3 覆盖掉的 spec 字段
+
+复制一份 spec 再覆盖，不改用户对象：
+
+| 字段 | 覆盖成 | 为什么 |
+| --- | --- | --- |
+| `target.override` | 假目标 URL | 绝不碰真实服务 |
+| `load` | `shared-iterations`，1 VU，`iterations` 次 | 要的是覆盖率不是压力 |
+| `thresholds` | `nil` | 假目标的延迟毫无意义，别让阈值决定退出码 |
+| `observe` / `abort` | `nil` | 没有真实系统可观测，也不该熔断 |
+
+覆盖 `load` 还有一个副作用是好的：用户写的是 2 小时恒定压力，空跑仍然是 3 次迭代，
+秒级返回。
+
+### 27.4 请求怎么对回步骤
+
+同一个请求可能匹配多个步骤的字面前缀：`/orders` 与 `/orders/${id}` 都匹配 `/orders/123`。
+如果按「能匹配就 +1」计数，两条都会显示「走到了」，而实际只走了其中一条——
+这种「看起来正常」的结果比报错更坏。
+
+所以取**最长字面前缀**，一个请求只记给一个步骤：
+
+```go
+// /orders/${id} -> /orders/   （保留变量前的分隔斜杠）
+// /            -> /
+func literalPrefix(path string) string
+```
+
+`match` 先按长度降序排候选，命中第一个即返回。分隔斜杠必须留着：`/orders` 去掉尾斜杠后
+会把 `/orders/123` 也算命中，但也会把 `/orders-archive` 算命中——那是另一个接口。
+
+### 27.5 未绑定变量只提示不判失败
+
+扫一遍所有步骤路径里的 `${x}`，如果没有任何步骤 `extract` 过 `x`、也不是数据集列，就写一条：
+
+```
+注意：路径里引用了没有来源的变量：noSuchVar（没有任何步骤 extract 它，也不是数据集列）
+```
+
+不判失败，因为变量也可能来自 `setup()` 的返回值——静态看不到。试跑的作用是「让人看到」，
+不是「替人判定」；把它做成 fail 会逼用户去关掉这项检查。
+
+### 27.6 失败的两种样子要分开说
+
+没拿到摘要时，原因至少有两类：
+
+- 脚本根本没加载起来（`could not initialize` / `could not load JS test`）——语法或表达式错，
+  这是空跑最有价值的发现；
+- 脚本跑了但 `handleSummary` 坏了，没写出 `__ENV.SUMMARY_OUT`。
+
+第一版的提示对两者都说「handleSummary 可能坏了」，把一个必然的语法错误指到了错误的方向。
+现在按 k6 输出分流：加载失败时说「k6 的解析器拒绝了生成的脚本」，否则才怀疑 `handleSummary`。
+
+判定口径：`OK = 退出码 0 且 没有步骤漏走`。漏走说明流程被 check 或异常提前中断了，
+即使 k6 认为没问题，这次空跑也没证明什么。
+
+### 27.7 接口
+
+```bash
+k6p dryrun -f spec.json [-iterations 3] [-json] [-timeout 60s]
+```
+
+退出码 `0` 跑得起来 / `1` 跑不起来 / `2` 跑不起来且原因是「本机没有 k6」。
+
+`POST /api/v1/dryrun`，body `{"scenarioId"|"spec", "iterations"}`；k6 缺失返回 503，
+其余错误 400；审计记 `scenario.dryrun`。控制台的「空跑一遍」直接取编辑器内容。
+
+### 27.8 实测
+
+```
+k6p dryrun -f docs/examples/local-smoke.json
+试跑 本地冒烟：静态目录 · 通过（53ms，k6 退出码 0）
+  root  /  × 3
+
+k6p dryrun -f bad2-spec.json      # checks 里写 "r.status ==="
+试跑 检查表达式坏了 · 没通过（45ms，k6 退出码 107）
+  未走到  a  / × 0
+  注意：脚本加载失败：k6 的解析器拒绝了生成的脚本（多半是 checks / 变量表达式写错了）
+```
+
+第二条是这套东西存在的理由：`k6p validate` 和 `k6p compile` 对这份 spec 都是绿的。
+
+### 27.9 踩坑
+
+40. **「跑完了」不等于「跑对了」。** k6 的退出码由阈值和脚本错误共同决定，只跑一次不出错
+    就认为脚本没问题，是这类工具最常见的自我欺骗。必须额外检查「每个步骤都被走到过」，
+    因为一个被 check 提前 `return` 掉的流程，k6 只会告诉你它跑完了。
+41. **错误提示指错方向比不提示更贵。** 「没摘要 → handleSummary 坏了」这个默认解释，
+    在脚本语法错误时把人引向一个根本没问题的函数。凡是把多个原因归到一句话的地方，
+    都要先分流再措辞。
+42. **假目标返回的字段是一份契约。** 少给一个 `id`，所有带 `/${id}` 的场景都会在试跑里
+    请求 `/orders/undefined`，然后「通过」——因为它确实请求成功了。假目标的字段要按
+    「提取链最常取什么」来给，而不是按「返回 200 就行」来给。

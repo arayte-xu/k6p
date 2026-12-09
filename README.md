@@ -58,6 +58,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 崩溃恢复 | ✅ | 控制面被杀后残留的 k6 进程，重启时按落库的控制地址停掉，再把执行标 orphaned |
 | Agent 自愈 | ✅ | 压测机重启后按 `jobs.json` 收回上一轮的 k6；控制面发现分片 404 立即判失败，不再干等 |
 | 跑前预检 | ✅ | 编译 + 目标守卫 + 逐个接口真打一次 + 容量，几百毫秒回答「这次能不能跑」 |
+| 空跑（dryrun） | ✅ | 对内置假目标跑几次迭代，拿 k6 自己的解析器验脚本：表达式错、变量取空、步骤没走到一次全暴露 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -405,6 +406,40 @@ k6p preflight -f spec.json
 预检只回答「能不能开始」，不判断系统好坏。它不模拟真实压力，也不替阈值做决定——
 那是压测本身的事。
 
+## 编译通过，脚本却跑不起来
+
+预检能告诉你「目标通不通」，但通不代表脚本对。生成 k6 脚本时，checks 里的条件、路径里的
+`${变量}` 都只是**原样拼进去的字符串**——编译器不看它们的语法，只有 k6 自己的 JS 解析器会。
+一个 `r.status ===` 少写了右操作数，编译照样通过，跑到线上第 0 秒才报 `Unexpected token )`。
+
+`k6p dryrun` 干的就是这件事：起一个**进程内的假目标**，把真 k6 对着它跑几次迭代。
+
+```bash
+k6p dryrun -f spec.json
+# 试跑 订单主链路 · 通过（53ms，k6 退出码 0）
+#   走到    list       /orders × 3   GET /orders
+#   走到    detail     /orders/${id} × 3   GET /orders/1
+
+k6p dryrun -f bad.json
+# 试跑 检查表达式坏了 · 没通过（45ms，k6 退出码 107）
+#   未走到  a          / × 0
+#   注意：脚本加载失败：k6 的解析器拒绝了生成的脚本（多半是 checks / 变量表达式写错了）
+```
+
+三个设计取舍：
+
+1. **假目标给全字段**：`{"ok":true,"id":"1","token":"dry-run-token","data":[]}`。提取不到 `id`
+   时路径会退化成 `/orders/undefined`，那才是最常见的坑，必须让提取链有机会拿到值。
+2. **请求按最长字面前缀对回步骤**：`/orders` 和 `/orders/${id}` 都能匹配 `/orders/123`，
+   只有最长的那条记这次命中，否则两条计数互相污染，看着都「走到了」。
+3. **不判性能**：假目标延迟没有意义，所以阈值全部清空——试跑只回答「跑不跑得起来」。
+
+顺手会检查**没有任何步骤 extract 过、也不是数据集列的 `${变量}`**，因为这些必然变成 `undefined`。
+只提示不判失败：变量也可能来自 setup 的返回值。
+
+控制台场景编辑页的「空跑一遍」同样用编辑器里的当前内容，接口 `POST /api/v1/dryrun`。
+它和预检是两件事，建议顺序是：预检（目标通不通）→ 空跑（脚本对不对）→ 发起。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -430,6 +465,7 @@ POST   /api/v1/scenarios/{id}/compile
 POST   /api/v1/validate             校验未保存的 TestSpec
 POST   /api/v1/compile              只编译不落库
 POST   /api/v1/preflight            跑前预检（scenarioId 或 spec 二选一）
+POST   /api/v1/dryrun               空跑：对内置假目标跑几次迭代，验脚本
 POST   /api/v1/runs                 发起执行
 GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
@@ -454,7 +490,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，26 章）](docs/k6-platform-design.md)
+- [设计方案（完整，27 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -463,7 +499,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 - **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程、多租户配额
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
-- **P3** Spec 模式的 mock 干跑、场景模板库
+- ~~**P3** Spec 模式的 mock 干跑~~ 已完成（见上文「编译通过，脚本却跑不起来」）；场景模板库仍缺
 - ~~**P4** soak 判据、自动熔断~~ 已完成（见上文「自动熔断与长稳判据」）
 - ~~**P5** 崩溃恢复~~ 已完成（见上文「控制面被杀了怎么办」「压测机被杀了怎么办」）；跨机器接管仍缺
 

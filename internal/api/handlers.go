@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/compiler"
+	"github.com/arayte-xu/k6p/internal/dryrun"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/preflight"
@@ -271,6 +273,53 @@ func (s *Server) preflightSpec(w http.ResponseWriter, r *http.Request) {
 	})
 	if req.ScenarioID != "" {
 		s.audit(r, "scenario.preflight", req.ScenarioID, "verdict="+res.Verdict)
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// dryrunSpec 对着内置假目标试跑一遍：验证「脚本跑得起来」，不碰真实目标。
+//
+// 它比 preflight 重（要真起一次 k6），但仍然是秒级；跑不起来通常是没有 k6 或编译失败，
+// 这两种情况返回 4xx/5xx，脚本自身的问题放在 200 的结果里。
+func (s *Server) dryrunSpec(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ScenarioID string     `json:"scenarioId"`
+		Spec       model.Spec `json:"spec"`
+		Iterations int        `json:"iterations"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+
+	spec := req.Spec
+	if req.ScenarioID != "" {
+		sc, err := s.store.GetScenario(r.Context(), req.ScenarioID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "scenario not found")
+			return
+		}
+		spec = sc.Spec
+	}
+	if spec.Target.BaseURL == "" {
+		writeErr(w, http.StatusBadRequest, "scenarioId or spec is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	res, err := dryrun.Run(ctx, &spec, dryrun.Options{Iterations: req.Iterations, Timeout: 60 * time.Second})
+	if err != nil {
+		// 没有 k6 是部署问题，不是用户输入问题，单独给 503 让前端能说清楚。
+		if strings.Contains(err.Error(), "找不到 k6") {
+			writeErr(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ScenarioID != "" {
+		s.audit(r, "scenario.dryrun", req.ScenarioID, fmt.Sprintf("ok=%v exit=%d", res.OK, res.ExitCode))
 	}
 	writeJSON(w, http.StatusOK, res)
 }

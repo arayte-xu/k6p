@@ -274,3 +274,36 @@ func TestPreflightUnsavedSpec(t *testing.T) {
 		t.Fatalf("probe check missing: %+v", out.Checks)
 	}
 }
+
+// 试跑接口：对未保存的 spec 也要能用，且真的会起一次 k6（CI 环境有 k6）。
+func TestDryRunUnsavedSpec(t *testing.T) {
+	if _, err := engine.LocateK6(); err != nil {
+		t.Skip("本机没有 k6")
+	}
+	h := newTestServer(t)
+	rec := do(t, h, http.MethodPost, "/api/v1/dryrun", map[string]any{
+		"spec":       json.RawMessage(sampleSpec),
+		"iterations": 1,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK    bool `json:"ok"`
+		Steps []struct {
+			ID   string `json:"id"`
+			Hits int64  `json:"hits"`
+		} `json:"steps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// sampleSpec 指向不存在的目标，但试跑打的是内置假目标，所以这里必须能跑通：
+	// 这正是「脚本对不对」和「目标通不通」分开验证的意义。
+	if !out.OK {
+		t.Fatalf("dry run failed: %s", rec.Body.String())
+	}
+	if len(out.Steps) != 1 || out.Steps[0].Hits == 0 {
+		t.Fatalf("steps = %+v", out.Steps)
+	}
+}

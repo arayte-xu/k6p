@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/compiler"
+	"github.com/arayte-xu/k6p/internal/dryrun"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/preflight"
@@ -41,6 +42,8 @@ func main() {
 		os.Exit(cmdValidate(os.Args[2:]))
 	case "preflight":
 		os.Exit(cmdPreflight(os.Args[2:]))
+	case "dryrun":
+		os.Exit(cmdDryRun(os.Args[2:]))
 	case "compile":
 		os.Exit(cmdCompile(os.Args[2:]))
 	case "version", "-v", "--version":
@@ -60,6 +63,7 @@ func usage() {
 用法:
   k6p validate -f <spec.json>              校验场景，不执行
   k6p preflight -f <spec.json> [选项]      跑前预检：编译 + 目标守卫 + 逐个接口试探 + 容量
+  k6p dryrun   -f <spec.json> [选项]      对着内置假目标试跑一遍：验证脚本跑得起来（不是压测）
   k6p compile  -f <spec.json> [-o out.js]  只编译出 k6 脚本
   k6p run      -f <spec.json> [选项]       执行一次压测
 
@@ -67,6 +71,11 @@ preflight 选项:
   -base-url string   覆盖 target.baseUrl（baseUrl 写成 ${env.NAME} 时必填，否则跳过探测）
   -json              以 JSON 输出，便于脚本消费
   -timeout duration  单个接口的探测超时（默认 3s）
+
+dryrun 选项:
+  -iterations int    试跑迭代次数（默认 3）
+  -json              以 JSON 输出
+  -timeout duration  整体超时（默认 60s）
 
 run 选项:
   -shards int        分片数（默认 1）
@@ -166,6 +175,69 @@ func cmdPreflight(args []string) int {
 	}
 
 	if res.Verdict == preflight.LevelFail {
+		return 1
+	}
+	return 0
+}
+
+// cmdDryRun 对着内置假目标试跑一遍。它验证的是「脚本跑得起来」，
+// 和 preflight 的「目标连得上」是两件不同的事，所以分成两条命令。
+func cmdDryRun(args []string) int {
+	fs := flag.NewFlagSet("dryrun", flag.ExitOnError)
+	file := fs.String("f", "", "TestSpec 文件")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	iterations := fs.Int("iterations", 3, "试跑迭代次数")
+	timeout := fs.Duration("timeout", 60*time.Second, "整体超时")
+	_ = fs.Parse(args)
+
+	if *file == "" {
+		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+	spec, err := loadSpec(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 2
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout+10*time.Second)
+	defer cancel()
+	res, err := dryrun.Run(ctx, spec, dryrun.Options{Iterations: *iterations, Timeout: *timeout})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "试跑没能开始:", err)
+		return 2
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		state := "通过"
+		if !res.OK {
+			state = "没通过"
+		}
+		fmt.Printf("试跑 %s · %s（%dms，k6 退出码 %d）\n\n", spec.Name, state, res.DurationMS, res.ExitCode)
+		for _, s := range res.Steps {
+			mark := "ok"
+			if s.Hits == 0 {
+				mark = "未走到"
+			}
+			line := fmt.Sprintf("  %-6s %-10s %s × %d", mark, s.ID, s.Path, s.Hits)
+			if s.Sample != "" {
+				line += "  例：" + s.Sample
+			}
+			fmt.Println(line)
+		}
+		for _, n := range res.Notes {
+			fmt.Println("  注意：" + n)
+		}
+		if res.Stderr != "" {
+			fmt.Println("\n--- k6 输出（末尾） ---")
+			fmt.Println(res.Stderr)
+		}
+	}
+
+	if !res.OK {
 		return 1
 	}
 	return 0

@@ -75,6 +75,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/validate", s.validateSpecBody)
 	mux.HandleFunc("POST /api/v1/compile", s.compileSpecBody)
 	mux.HandleFunc("POST /api/v1/preflight", s.preflightSpec)
+	mux.HandleFunc("POST /api/v1/dryrun", s.dryrunSpec)
 
 	mux.HandleFunc("POST /api/v1/runs", s.startRun)
 	mux.HandleFunc("GET /api/v1/runs", s.listRuns)

@@ -48,6 +48,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 访问控制 | ✅ | `K6P_API_TOKEN` / `K6P_AGENT_TOKEN`，未配置即关闭 |
 | 生产目标准入 | ✅ | 命中 `K6P_PROD_HOSTS` 时需 `allowProdTest` + 审批人 + 工单，CLI 同样受限 |
 | Webhook 通知 | ✅ | 执行结束推飞书 / 钉钉 / 企业微信 / 自定义 JSON |
+| 服务端观测 | ✅ | 压测期间按间隔拉 Prometheus，结果随 run 落库，与客户端 p95 做相关性归因 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §12，代码未实现 |
 
 ## 目录
@@ -66,6 +67,7 @@ internal/api          HTTP 接口
 internal/ai           TestSpec 生成与报告解读
 internal/policy       生产目标准入（域名清单 + allowProdTest + 审批）
 internal/notify       执行结束 webhook 通知
+internal/observe      Prometheus 采样（instant query，随 run 落库）
 pkg/model             领域模型
 web                   控制台（embed 进二进制，零 CDN 依赖）
 hack/mockk6           假 k6：没有真实 k6 时验证编排链路
@@ -154,6 +156,42 @@ curl -s localhost:8080/api/v1/runs/<id>/export      # Markdown，可直接贴 PR
 回归判定不靠感觉：p95/p99 上涨 ≥20%、吞吐下跌 ≥10%、错误率上涨 ≥1 个百分点，任一条命中就列入
 `regressions`。阈值是常量，改代码才能改判据，避免每次讨论「这次算不算回退」。
 
+## 接入被测系统的观测
+
+压测机只能看到「请求慢了」，看不到「为什么慢」。在场景里写 `observe`，平台会在执行期间
+按间隔拉 Prometheus，把结果和客户端 p95 放在同一根时间轴上对齐：
+
+```json
+{
+  "observe": {
+    "prometheus": "http://prom.internal:9090",
+    "intervalSec": 5,
+    "queries": [
+      { "name": "cpu", "expr": "rate(container_cpu_usage_seconds_total[1m])", "unit": "core", "higherIsWorse": true },
+      { "name": "db_pool_wait", "expr": "pg_stat_activity_count{state=\"active\"}", "unit": "conn" }
+    ]
+  }
+}
+```
+
+几条约定：
+
+- 只发 instant query，窗口计算自己写在 PromQL 里（`rate(...[1m])`）。平台不另造一套口径，也不会替你补点。
+- 采样点落在本地 SQLite（`run_sample` 表），随 run 保留，事后能复现；不引入时序库。
+- 报告里的观测段只做一件事：算每条服务端序列与客户端 p95 的皮尔逊相关系数，样本不足 5 个或某条方差为 0 就不出结论。
+
+实测一次（`6 VU × 30s`，服务端故意随负载变慢，Prometheus 用桩）：
+
+```bash
+curl -s localhost:8080/api/v1/runs/<id>/observe | jq '.summary, .correlations'
+# "cpu 与客户端延迟强同向变化（r=0.98），是本次压测最可疑的瓶颈"
+# [{ "series": "cpu", "r": 0.983, "samples": 12, "strength": "强" }]
+```
+
+控制台报告页会画一张多曲线图，p95 虚线在上、服务端序列各自归一化在下，旁边是相关系数表；
+Markdown 导出也带这一段。最高 |r| 都不到 0.5 时，报告会直接写「瓶颈可能不在被测服务内部」——
+比留一片空白有用。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -182,7 +220,8 @@ POST   /api/v1/runs                 发起执行
 GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
 POST   /api/v1/runs/{id}/stop
-GET    /api/v1/runs/{id}/report     结论报告
+GET    /api/v1/runs/{id}/report     结论报告（含观测段）
+GET    /api/v1/runs/{id}/observe    只取服务端时间线与相关性
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
 GET    /api/v1/runs/{id}/export     导出 Markdown（?format=json 回原始报告）
 GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
@@ -198,7 +237,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## 文档
 
-- [设计方案（完整，19 章）](docs/k6-platform-design.md)
+- [设计方案（完整，20 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -206,7 +245,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 - **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
-- **P2** 被测系统观测接入（Prometheus）、端到端归因、变点检测与拐点标注
+- **P2** 端到端归因、变点检测与拐点标注（观测接入已落地，见上文）
 - **P3** Spec 模式的 mock 干跑、场景模板库
 - **P4** soak 判据、自动熔断
 

@@ -28,6 +28,9 @@ type Spec struct {
 	SLO         *SLO              `json:"slo,omitempty"`
 	Tags        map[string]string `json:"tags,omitempty"`
 
+	// Observe 是被测系统侧的 Prometheus 采样配置，留空则不采集。
+	Observe *Observe `json:"observe,omitempty"`
+
 	// AllowProdTest 是「允许压生产」的显式声明。默认 false。
 	// 平台侧的准入策略会拿它和 K6P_PROD_HOSTS 一起判断，两者都在才放行。
 	AllowProdTest bool `json:"allowProdTest,omitempty"`
@@ -125,6 +128,28 @@ type Signer struct {
 type Hook struct {
 	Concurrency int    `json:"concurrency,omitempty"`
 	Steps       []Step `json:"steps"`
+}
+
+// Observe 是被测系统侧的观测配置。
+//
+// 只接 Prometheus 协议：压测机看得到的是「请求慢」，服务端才看得到「为什么慢」。
+// 没有这一段，归因最多到「服务端饱和」，说不出是连接池、GC 还是下游。
+type Observe struct {
+	// Prometheus 是查询入口，例如 http://prom.internal:9090。
+	Prometheus string `json:"prometheus"`
+	// IntervalSec 是采样间隔，默认 5 秒。太密会把 Prometheus 打疼，太疏看不出拐点。
+	IntervalSec int `json:"intervalSec,omitempty"`
+	// LookbackSec 是 PromQL 里 rate(...[1m]) 的窗口参照，仅作说明用。
+	Queries []ObserveQuery `json:"queries"`
+}
+
+// ObserveQuery 是一条 PromQL 采样。
+type ObserveQuery struct {
+	Name string `json:"name"`
+	Expr string `json:"expr"`
+	Unit string `json:"unit,omitempty"`
+	// HigherIsWorse 影响归因措辞：CPU 升高是坏事，空闲连接数升高不是。
+	HigherIsWorse *bool `json:"higherIsWorse,omitempty"`
 }
 
 // Threshold 编译成 k6 的 threshold 语法，selector 对应 tag 过滤。

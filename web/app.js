@@ -730,6 +730,95 @@ function renderCompare(cmp) {
     </div>`;
 }
 
+/* 观测段配色：p95 固定红，避免和服务端序列混淆。 */
+const OBS_COLORS = ['#4f9cf9', '#3fb950', '#d29922', '#a371f7', '#39c5cf', '#f0883e'];
+
+function renderObserve(ob) {
+  if (!ob || !ob.enabled) return '';
+  const series = ob.series || [];
+  const corr = ob.correlations || [];
+
+  const legend = [
+    `<span class="lg"><i style="background:#f85149"></i>客户端 p95 · ms</span>`,
+    ...series.map((s, i) =>
+      `<span class="lg"><i style="background:${OBS_COLORS[i % OBS_COLORS.length]}"></i>${esc(s.name)}${s.unit ? ' · ' + esc(s.unit) : ''}</span>`),
+  ].join('');
+
+  const rows = corr.map(c => `<tr>
+      <td class="mono">${esc(c.series)}</td>
+      <td class="num">${c.r >= 0 ? '+' : ''}${c.r.toFixed(2)}</td>
+      <td class="num">${c.samples}</td>
+      <td>${esc(c.strength)}</td>
+      <td class="muted">${esc(c.verdict || '')}</td>
+    </tr>`).join('');
+
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">被测系统观测</h3>
+        <span class="muted" style="font-size:12px">${esc(ob.prometheus || '')} · 每 ${ob.intervalSec || 5}s 采样</span>
+      </div>
+      <div style="margin-bottom:10px">${esc(ob.summary || '')}</div>
+      <canvas id="obs-chart" width="1200" height="240" style="height:240px"></canvas>
+      <div class="obs-legend">${legend}</div>
+      ${rows ? `
+      <table style="margin-top:12px">
+        <thead><tr><th>服务端指标</th><th>r</th><th>配对样本</th><th>强弱</th><th>解读</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>` : ''}
+      <div class="muted" style="font-size:12px;margin-top:8px">
+        每条曲线按自身量程拉伸，只用于看走势是否同步，不要横向比较幅度。
+      </div>
+    </div>`;
+}
+
+function drawObserveChart(ob) {
+  const canvas = document.getElementById('obs-chart');
+  if (!canvas || !ob || !ob.enabled) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const p95 = ob.clientP95 || [];
+  const series = ob.series || [];
+  const ts = [...p95.map(p => p.t), ...series.flatMap(s => (s.points || []).map(p => p.t))];
+  if (ts.length < 2) return;
+  const t0 = Math.min(...ts), t1 = Math.max(...ts);
+  const span = Math.max(t1 - t0, 1);
+
+  ctx.strokeStyle = 'rgba(42,50,61,.8)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = 6 + ((h - 16) / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const X = t => 6 + ((t - t0) / span) * (w - 12);
+  // 每条线各自归一化到绘图区，量纲不同也能看相位。
+  const draw = (pts, color, dashed) => {
+    if (pts.length < 2) return;
+    const vs = pts.map(p => p.v);
+    const lo = Math.min(...vs), hi = Math.max(...vs);
+    const rng = hi - lo || 1;
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const y = h - 10 - ((p.v - lo) / rng) * (h - 20);
+      i === 0 ? ctx.moveTo(X(p.t), y) : ctx.lineTo(X(p.t), y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(dashed ? [5, 4] : []);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+
+  draw(p95, '#f85149', true);
+  series.forEach((s, i) => draw(s.points || [], OBS_COLORS[i % OBS_COLORS.length], false));
+}
+
 function renderReport(box, rep, cmp) {
   const agg = rep.aggregate || {};
   const concl = rep.conclusion;
@@ -763,6 +852,8 @@ function renderReport(box, rep, cmp) {
     </div>
 
     ${cmp && cmp.baseRunId ? renderCompare(cmp) : ''}
+
+    ${renderObserve(rep.observe)}
 
     <div class="grid cols-2">
       <div class="card">
@@ -811,6 +902,7 @@ function renderReport(box, rep, cmp) {
   `;
 
   const aiBtn = document.getElementById('ai-analyze');
+  drawObserveChart(rep.observe);
   aiBtn.onclick = async () => {
     const box = document.getElementById('ai-text');
     aiBtn.disabled = true;

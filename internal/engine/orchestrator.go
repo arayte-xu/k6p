@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/metrics"
+	"github.com/arayte-xu/k6p/internal/observe"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
 )
@@ -30,6 +32,9 @@ type Orchestrator struct {
 	mu     sync.Mutex
 	active map[string]*activeRun
 	agents []AgentTarget
+	// observe 记录哪些执行开启了服务端观测（有 observe 配置）。
+	observe map[string]bool
+	logger  *slog.Logger
 
 	// onFinish 在每次执行进入终态后回调，用来做通知一类的副作用。
 	// 放在这里是因为只有编排器知道"这一轮真的结束了"，包括失败与超时。
@@ -214,6 +219,16 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	ctx := parent
 	o.setStatus(ctx, run.ID, store.RunQueued, "")
 
+	// 0. 有 observe 配置就同时开一路服务端采样。与压测并行，失败不影响压测。
+	if col := observe.New(run.ID, run.Spec.Observe, o.store, o.logger); col != nil {
+		o.setObserving(run.ID, true)
+		go func() {
+			defer o.setObserving(run.ID, false)
+			col.Run(ctx)
+		}()
+		o.log().Info("observe: sampling started", "run", run.ID, "interval", col.Interval().String(), "queries", len(run.Spec.Observe.Queries))
+	}
+
 	// 1. 编译。编译失败说明场景本身有问题，直接失败，不烧压测窗。
 	res, err := compiler.CompileSpec(&run.Spec)
 	if err != nil {
@@ -380,6 +395,54 @@ func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []ShardHandl
 	return nil
 }
 
+// recordClientSample 把实时快照写进时间线。
+//
+// 只在开始观测（有 Prometheus 配置）时写：没有服务端指标时，客户端曲线看 SSE 就够，
+// 没必要为每次执行都往 SQLite 里塞几千行。
+func (o *Orchestrator) recordClientSample(ctx context.Context, runID string, snap *liveSnapshot) {
+	if !o.observing(runID) {
+		return
+	}
+	ts := snap.At.UnixMilli()
+	pts := []store.Sample{
+		{RunID: runID, Series: store.SeriesClientRPS, TsMs: ts, Value: snap.RPS, Unit: "req/s"},
+		{RunID: runID, Series: store.SeriesClientP95, TsMs: ts, Value: snap.P95, Unit: "ms"},
+		{RunID: runID, Series: store.SeriesClientErrorRate, TsMs: ts, Value: snap.ErrorRate, Unit: "ratio"},
+		{RunID: runID, Series: store.SeriesClientVUs, TsMs: ts, Value: float64(snap.VUs), Unit: "vu"},
+	}
+	if err := o.store.AddSamples(ctx, pts); err != nil {
+		o.log().Warn("engine: persist client samples", "run", runID, "err", err)
+	}
+}
+
+// observeRuns 记录哪些执行开了观测。用 map 而不是往 run 上塞字段，
+// 是因为 watch 与 collect 之间只传了 ID。
+func (o *Orchestrator) setObserving(runID string, on bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.observe == nil {
+		o.observe = map[string]bool{}
+	}
+	if on {
+		o.observe[runID] = true
+	} else {
+		delete(o.observe, runID)
+	}
+}
+
+func (o *Orchestrator) observing(runID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.observe[runID]
+}
+
+func (o *Orchestrator) log() *slog.Logger {
+	if o.logger != nil {
+		return o.logger
+	}
+	return slog.Default()
+}
+
 // watch 每 2 秒抓一次实时指标，跑规则判定，直到全部分片退出。
 func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []ShardHandle, shards []store.Shard) []*Result {
 	results := make([]*Result, len(handles))
@@ -425,6 +488,8 @@ func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []Shar
 				continue
 			}
 			o.publish(run.ID, EventMetric, snap)
+			// 客户端点也落库，和服务端采样放在同一根时间轴上，事后才能对齐。
+			o.recordClientSample(ctx, run.ID, snap)
 
 			// 规则一：压测机打不满目标速率，本轮数据不可信。
 			if snap.DroppedIterations > 0 && !seen["dropped"] {

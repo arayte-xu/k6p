@@ -2,6 +2,7 @@ package report
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -90,6 +91,37 @@ func Markdown(r *Report, cmp *Comparison) string {
 			fmt.Fprintf(&b, "- [%s] **%s**：%s\n", i.Severity, i.Title, i.Detail)
 		}
 		b.WriteString("\n")
+	}
+
+	// 服务端观测：有数据才写，没采到就不占篇幅。
+	if o := r.Observe; o != nil && o.Enabled {
+		b.WriteString("### 被测系统观测\n\n")
+		fmt.Fprintf(&b, "%s\n\n", o.Summary)
+		if len(o.Correlations) > 0 {
+			b.WriteString("| 指标 | 相关系数 r | 样本 | 强弱 |\n|---|---|---|---|\n")
+			for _, c := range o.Correlations {
+				fmt.Fprintf(&b, "| %s | %+.2f | %d | %s |\n", c.Series, c.R, c.Samples, c.Strength)
+			}
+			b.WriteString("\n")
+		}
+		if len(o.Series) > 0 {
+			b.WriteString("| 指标 | 采样点 | 最小 | 最大 | 平均 |\n|---|---|---|---|---|\n")
+			for _, s := range o.Series {
+				if len(s.Points) == 0 {
+					continue
+				}
+				mn, mx, sum := s.Points[0].V, s.Points[0].V, 0.0
+				for _, p := range s.Points {
+					mn = math.Min(mn, p.V)
+					mx = math.Max(mx, p.V)
+					sum += p.V
+				}
+				fmt.Fprintf(&b, "| %s | %d | %.3f | %.3f | %.3f |\n",
+					s.Name, len(s.Points), mn, mx, sum/float64(len(s.Points)))
+			}
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "_服务端数据来自 %s，采样间隔 %ds_\n\n", o.Prometheus, o.IntervalSec)
 	}
 
 	fmt.Fprintf(&b, "_执行 %s，生成于 %s_\n", short(r.RunID), time.Now().Format("2006-01-02 15:04:05"))

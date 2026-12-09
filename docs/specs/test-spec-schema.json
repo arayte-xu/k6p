@@ -181,7 +181,53 @@
         "errorRate": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
-    "tags": { "type": "object", "additionalProperties": { "type": "string" } }
+    "tags": { "type": "object", "additionalProperties": { "type": "string" } },
+    "observe": {
+      "type": "object",
+      "description": "被测系统侧的 Prometheus 采样（§21）。留空则不采集，报告里也不会出现观测段",
+      "required": ["prometheus", "queries"],
+      "additionalProperties": false,
+      "properties": {
+        "prometheus": {
+          "type": "string",
+          "format": "uri",
+          "description": "Prometheus 查询入口，例如 http://prom.internal:9090"
+        },
+        "intervalSec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 5,
+          "description": "采样间隔秒数，平台下限 1 秒"
+        },
+        "queries": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "required": ["name", "expr"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_.-]+$",
+                "description": "报告里显示的名字，同一场景内唯一"
+              },
+              "expr": {
+                "type": "string",
+                "description": "PromQL instant query，窗口计算写在表达式里，如 rate(cpu[1m])"
+              },
+              "unit": { "type": "string", "description": "单位，仅用于展示" },
+              "higherIsWorse": {
+                "type": "boolean",
+                "description": "指标升高是否代表更差，用于归因措辞"
+              }
+            }
+          }
+        }
+      }
+    }
   },
   "$defs": {
     "hook": {

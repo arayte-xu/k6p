@@ -376,7 +376,32 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	insights, _ := s.store.ListInsights(r.Context(), id)
 
 	rep := report.Build(run, shards, insights)
+	// 服务端观测段：没采到就是 nil，报告里不会出现空壳。
+	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
+		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// observeSeries 只返回时间线，方便前端单独画图或外部系统取数。
+func (s *Server) observeSeries(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	samples, err := s.store.ListSamples(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := report.BuildObserve(samples, run.Spec.Observe)
+	if out == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "series": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // compareRun 把本次执行和同场景上一次已完成的执行放在一起看。
@@ -429,6 +454,9 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	shards, _ := s.store.ListShards(r.Context(), id)
 	insights, _ := s.store.ListInsights(r.Context(), id)
 	rep := report.Build(run, shards, insights)
+	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
+		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+	}
 
 	if r.URL.Query().Get("format") == "json" {
 		writeJSON(w, http.StatusOK, rep)

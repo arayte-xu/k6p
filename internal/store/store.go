@@ -158,6 +158,18 @@ CREATE TABLE IF NOT EXISTS audit (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit(created_at DESC);
+
+-- run_sample 存一整条时间线：既有客户端侧（rps/p95），也有服务端 Prometheus 采样。
+-- 客户端点的 name 加 client. 前缀，便于在同一张表里按时间对齐。
+CREATE TABLE IF NOT EXISTS run_sample (
+    run_id     TEXT NOT NULL,
+    series     TEXT NOT NULL,
+    ts_ms      INTEGER NOT NULL,
+    value      REAL NOT NULL,
+    unit       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, series, ts_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_sample_run ON run_sample(run_id, ts_ms);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

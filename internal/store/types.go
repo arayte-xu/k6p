@@ -140,3 +140,20 @@ type Audit struct {
 	IP        string
 	CreatedAt time.Time
 }
+
+// Sample 是时间线上的一个点。客户端与服务端指标共用这个结构。
+type Sample struct {
+	RunID  string
+	Series string
+	TsMs   int64
+	Value  float64
+	Unit   string
+}
+
+// 客户端侧保留的序列名。带 client. 前缀，和 Prometheus 指标区分开。
+const (
+	SeriesClientRPS       = "client.rps"
+	SeriesClientP95       = "client.p95"
+	SeriesClientErrorRate = "client.error_rate"
+	SeriesClientVUs       = "client.vus"
+)

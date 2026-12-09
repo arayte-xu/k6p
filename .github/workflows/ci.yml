@@ -1052,3 +1052,120 @@ jobs:
 
           kill "$REV_PID" || true
           echo "scenario revisions e2e ok"
+      - name: 槽位满了可以排队，不用人守着等
+        run: |
+          # 配额挡下来是明确的信号，但很多时候人只是不想「等一个跑完再回来点一次」。
+          # 现在可以带 queue:true 发起：进队、留在库里、可查位置、可取消，
+          # 槽位一空就自动接上，而且按当初要的分片数起。
+          K6P_MAX_ACTIVE_RUNS=1 ./bin/k6p-server -addr :18118 -db /tmp/k6p-queue.db \
+              -work /tmp/runs-queue -max-shards 4 -queue-tick 1s -queue-max-wait 8s \
+              > /tmp/queue-server.log 2>&1 &
+          QPID=$!
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:18118/healthz >/dev/null && break; sleep 0.5; done
+
+          mkscen() {  # $1=名字 $2=duration
+            jq -n --arg n "$1" --arg d "$2" '{version:1,name:$n,
+              target:{baseUrl:"http://127.0.0.1:18118",env:"local"},
+              load:{model:"constant-vus",vus:1,duration:$d},
+              flow:[{id:"h",method:"GET",path:"/healthz"}]}' > /tmp/qspec.json
+            jq -n --slurpfile s /tmp/qspec.json --arg n "$1" '{name:$n, spec:$s[0]}' \
+              | curl -sf -X POST http://127.0.0.1:18118/api/v1/scenarios \
+                  -H 'Content-Type: application/json' -d @- | jq -r '.ID'
+          }
+          LONG_SCN=$(mkscen 长跑 30s)
+          SHORT_SCN=$(mkscen 短跑 4s)
+          test -n "$LONG_SCN" -a "$LONG_SCN" != "null" || { echo "::error::场景没建出来"; exit 1; }
+
+          # 1) 先让唯一槽位被占住
+          LONG=$(curl -sf -X POST http://127.0.0.1:18118/api/v1/runs -H 'Content-Type: application/json' \
+            -d "{\"scenarioId\":\"$LONG_SCN\",\"shards\":1}" | jq -r '.ID // .id')
+          test -n "$LONG" -a "$LONG" != "null" || { echo "::error::占位执行没起来"; exit 1; }
+
+          # 2) queue:true 进队（202 + queued），不带 queue 的照旧被拒（429）
+          CODE=$(curl -s -o /tmp/q1.json -w '%{http_code}' -X POST http://127.0.0.1:18118/api/v1/runs \
+            -H 'Content-Type: application/json' -H 'X-K6P-Actor: alice' \
+            -d "{\"scenarioId\":\"$SHORT_SCN\",\"shards\":2,\"queue\":true}")
+          test "$CODE" = "202" || { echo "::error::排队应返回 202，得到 $CODE（$(cat /tmp/q1.json)）"; exit 1; }
+          Q1=$(jq -r '.ID // .id' /tmp/q1.json)
+          test "$(jq -r '.Status // .status' /tmp/q1.json)" = "queued" || {
+            echo "::error::排队中的状态应为 queued（$(cat /tmp/q1.json)）"; exit 1; }
+          REASON=$(jq -r '.Error // .error' /tmp/q1.json)
+          echo "queued reason: $REASON"
+          case "$REASON" in
+            排队中*上限*) ;;
+            *) echo "::error::记录里应写清为什么在排（$REASON）"; exit 1;;
+          esac
+
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18118/api/v1/runs \
+            -H 'Content-Type: application/json' -d "{\"scenarioId\":\"$SHORT_SCN\"}")
+          test "$CODE" = "429" || { echo "::error::不带 queue 应照旧 429，得到 $CODE"; exit 1; }
+
+          # 3) 排在哪儿、被什么挡住，详情里要看得见；排队中不该有分片（还没开始）
+          curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q1" > /tmp/q3.json
+          POS=$(jq -r '.queue.position // 0' /tmp/q3.json)
+          BLOCKED=$(jq -r '.queue.blocked // ""' /tmp/q3.json)
+          test "$POS" = "1" || { echo "::error::队列位置应为 1，得到 $POS（$(cat /tmp/q3.json)）"; exit 1; }
+          case "$BLOCKED" in
+            *1/1*) ;;
+            *) echo "::error::应说明被 1/1 挡住（$BLOCKED）"; exit 1;;
+          esac
+          test "$(jq -r '.shards | length' /tmp/q3.json)" = "0" || {
+            echo "::error::排队中的执行不该有分片"; exit 1; }
+
+          # 4) 排过 max-wait（8 秒）还没轮到就放弃，不能无声地躺一整天
+          ST=""
+          for i in $(seq 1 30); do
+            ST=$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q1" | jq -r '.run.Status // .Status')
+            [ "$ST" = "aborted" ] && break
+            sleep 0.5
+          done
+          test "$ST" = "aborted" || { echo "::error::排队超时应转 aborted，得到 $ST"; exit 1; }
+          QERR=$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q1" | jq -r '.run.Error // .error')
+          echo "queue timeout: $QERR"
+          case "$QERR" in
+            *放弃*) ;;
+            *) echo "::error::超时原因应说明放弃了（$QERR）"; exit 1;;
+          esac
+
+          # 5) 再排一条，然后把占位的停掉：它应该自己接上，不用人再点一次
+          CODE=$(curl -s -o /tmp/q4.json -w '%{http_code}' -X POST http://127.0.0.1:18118/api/v1/runs \
+            -H 'Content-Type: application/json' \
+            -d "{\"scenarioId\":\"$SHORT_SCN\",\"shards\":2,\"queue\":true}")
+          test "$CODE" = "202" || { echo "::error::第二条应进队，得到 $CODE（$(cat /tmp/q4.json)）"; exit 1; }
+          Q2=$(jq -r '.ID // .id' /tmp/q4.json)
+
+          curl -sf -X POST "http://127.0.0.1:18118/api/v1/runs/$LONG/stop" \
+            -H 'Content-Type: application/json' -d '{"mode":"force"}' >/dev/null
+          ST=""
+          for i in $(seq 1 40); do
+            ST=$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.run.Status // .Status')
+            case "$ST" in running|completed) break;; esac
+            sleep 0.5
+          done
+          case "$ST" in
+            running|completed) ;;
+            *) echo "::error::槽位空出后队列应自动接上，得到 $ST（$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2")）"; exit 1;;
+          esac
+          echo "queue picked up: run=$Q2 status=$ST"
+          test "$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.run.Error // .error')" = "" || {
+            echo "::error::轮到之后不该还留着排队原因"; exit 1; }
+          test "$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.shards | length')" = "2" || {
+            echo "::error::轮到后应按当初要的 2 个分片起"; exit 1; }
+
+          # 6) 排队中的执行可以直接退出队列，之后不会被拉起来
+          CODE=$(curl -s -o /tmp/q5.json -w '%{http_code}' -X POST http://127.0.0.1:18118/api/v1/runs \
+            -H 'Content-Type: application/json' \
+            -d "{\"scenarioId\":\"$SHORT_SCN\",\"queue\":true}")
+          if [ "$CODE" = "202" ]; then
+            Q3=$(jq -r '.ID // .id' /tmp/q5.json)
+            DEQ=$(curl -sf -X POST "http://127.0.0.1:18118/api/v1/runs/$Q3/stop" \
+              -H 'Content-Type: application/json' -d '{}' | jq -r '.mode')
+            test "$DEQ" = "dequeue" || { echo "::error::排队中的执行应走退出队列，得到 $DEQ"; exit 1; }
+            test "$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q3" | jq -r '.run.Status // .Status')" = "aborted" || {
+              echo "::error::退出队列后应为 aborted"; exit 1; }
+          else
+            echo "note: 槽位又满了，跳过退出队列的断言（$CODE）"
+          fi
+
+          kill "$QPID" || true
+          echo "queue e2e ok"

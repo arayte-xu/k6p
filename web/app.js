@@ -106,6 +106,14 @@ function timeAgo(iso) {
   return Math.floor(s / 86400) + ' 天前';
 }
 
+// waitText 把秒数说成「1 分 20 秒」这种读得出来的样子。
+function waitText(sec) {
+  const n = Math.max(0, Math.round(sec || 0));
+  if (n < 60) return n + ' 秒';
+  const m = Math.floor(n / 60), r = n % 60;
+  return r ? `${m} 分 ${r} 秒` : `${m} 分`;
+}
+
 function statusTag(s) {
   const map = {
     pass: 'pass', fail: 'fail', doubtful: 'doubtful',
@@ -852,6 +860,19 @@ async function startRunDialog(scenarioId) {
     toast('已发起 ' + run.ID.slice(0, 8));
     navigate('#/run/' + run.ID);
   } catch (e) {
+    // 被配额挡下不是死路：槽位会空出来。这里把「排队」作为一个明确的选择给出来，
+    // 而不是偷偷替用户改成排队——被拒本身是有效信息，只有想要的人才该等。
+    if (/上限/.test(e.message) && confirm(`槽位满了：${e.message}\n\n要排队等一个槽位吗？轮到时会自动开始，也可以随时退出队列。`)) {
+      body.queue = true;
+      try {
+        const run = await api('/api/v1/runs', { method: 'POST', body: JSON.stringify(body) });
+        toast('已排队 ' + run.ID.slice(0, 8));
+        navigate('#/run/' + run.ID);
+      } catch (e2) {
+        toast(e2.message, true);
+      }
+      return;
+    }
     toast(e.message, true);
   }
 }
@@ -921,10 +942,20 @@ async function renderRunDetail(id) {
       </div>
       <div class="row">
         <span id="run-status">${statusTag(data.run.Status)}</span>
-        <button class="btn danger" id="stop">停止</button>
+        <button class="btn danger" id="stop">${data.queue ? '退出队列' : '停止'}</button>
       </div>
     </div>
-    ${data.run.Error ? `<div class="card" style="margin-bottom:16px;border-color:#5a2a2a">
+    ${data.queue ? `<div class="card" style="margin-bottom:16px;border-color:#5a4a2a">
+      <h3>排队中 · 第 ${data.queue.position} 位</h3>
+      <div class="row">
+        <span class="muted">前面还有 <b>${data.queue.ahead}</b> 个在排队</span>
+        <span class="muted">占着槽位：${esc(data.queue.blocked)}</span>
+        <span class="muted">已等 ${waitText(data.queue.waitedSec)}</span>
+        ${data.queue.maxWaitSec ? `<span class="muted">最多等 ${waitText(data.queue.maxWaitSec)}</span>` : ''}
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:6px">每 ${data.queue.tickSec} 秒看一次槽位；一空就自动开始。不想等就点右上角「退出队列」。</div>
+    </div>` : ''}
+    ${data.run.Error && !data.queue ? `<div class="card" style="margin-bottom:16px;border-color:#5a2a2a">
       <h3>为什么是这个状态</h3>
       <div class="mono" style="font-size:12px;color:#ff9c9c;white-space:pre-wrap">${esc(data.run.Error)}</div>
     </div>` : ''}
@@ -959,14 +990,15 @@ async function renderRunDetail(id) {
   renderShards(data.shards || []);
   renderEvents(data.insights || []);
 
+  const queued = !!data.queue;
   document.getElementById('stop').onclick = async () => {
-    if (!confirm('确认停止本次压测？')) return;
+    if (!confirm(queued ? '确认退出队列？退出后不会轮到你。' : '确认停止本次压测？')) return;
     try {
       await api('/api/v1/runs/' + data.run.ID + '/stop', {
         method: 'POST',
         body: JSON.stringify({ mode: 'graceful' }),
       });
-      toast('已发送停止指令');
+      toast(queued ? '已退出队列' : '已发送停止指令');
     } catch (e) {
       toast(e.message, true);
     }

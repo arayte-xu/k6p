@@ -35,6 +35,11 @@ type Server struct {
 	k6Version string
 	startedAt time.Time
 	log       *slog.Logger
+	// queue 是「配额满了先排队」的节拍与上限，见 queue.go。
+	queue QueueOptions
+	// launch 让单测换掉「怎么把一条执行跑起来」。队列要验的是调度、
+	// 状态机和顺序，不是 k6 进程；真跑一次要几百毫秒，还会污染测试机的进程表。
+	launch func(*store.Run, int) error
 }
 
 // New 组装 API 服务。
@@ -61,7 +66,16 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		k6Version: k6Version,
 		startedAt: time.Now(),
 		log:       log,
+		queue:     DefaultQueueOptions(),
 	}
+}
+
+// start 把一条执行真正交给编排器；单测可通过 launch 注入替身。
+func (s *Server) start(run *store.Run, shards int) error {
+	if s.launch != nil {
+		return s.launch(run, shards)
+	}
+	return s.orch.Start(run, shards)
 }
 
 // Handler 返回带中间件的路由。

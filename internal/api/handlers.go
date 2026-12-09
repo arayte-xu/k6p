@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -384,6 +385,12 @@ type startRunRequest struct {
 	ApprovedBy string   `json:"approvedBy"`
 	Ticket     string   `json:"ticket"`
 	Reason     string   `json:"reason"`
+
+	// Queue 为 true 表示「槽位满了就排队，别直接拒」。
+	//
+	// 默认 false：配额挡下来是个明确的信号，替所有人改成排队会让「被拒」
+	// 这件本该立刻知道的事变成一条静默等待的记录。要排队的调用方自己说。
+	Queue bool `json:"queue"`
 }
 
 // resolveActor 决定这次发起算在谁头上。
@@ -434,7 +441,13 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
-	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", run.ScenarioID, max(1, req.Shards)))
+	if status == http.StatusAccepted {
+		// 排队和发起是两件事：审计上分开，事后才分得清「这条等了 20 分钟才跑」。
+		s.audit(r, "run.queued", run.ID, fmt.Sprintf("scenario=%s reason=%s", run.ScenarioID, run.Error))
+		writeJSON(w, http.StatusAccepted, run)
+		return
+	}
+	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", run.ScenarioID, run.Shards))
 	if names := (&policy.Approval{Approvers: req.Approvers, ApprovedBy: req.ApprovedBy}).Names(); len(names) > 0 {
 		s.audit(r, "run.approved", run.ID,
 			fmt.Sprintf("approvers=%s ticket=%s requester=%s", strings.Join(names, ","), req.Ticket, run.TriggeredBy))
@@ -490,6 +503,10 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 	// 不读请求头——否则谁都能把一次 500 VU 的执行记到别人项目头上。
 	project := defaultStr(sc.ProjectID, "default")
 	if err := s.checkQuota(ctx, requester, project, plan.TotalVUs); err != nil {
+		var ex *quota.Exceeded
+		if req.Queue && errors.As(err, &ex) && queueableKind(ex.Kind) {
+			return s.enqueueRun(ctx, req, sc, spec, plan.TotalVUs, plan.TotalRPS, requester, project, err)
+		}
 		return nil, http.StatusTooManyRequests, err
 	}
 
@@ -504,20 +521,53 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
 		Actor:        requester,
 		ProjectID:    project,
+		Shards:       shardCount(req.Shards),
 	}
 	if err := s.store.CreateRun(ctx, run); err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
 
-	shards := req.Shards
-	if shards <= 0 {
-		shards = 2
-	}
-	if err := s.orch.Start(run, shards); err != nil {
+	if err := s.start(run, run.Shards); err != nil {
 		_ = s.store.SetRunStatus(ctx, run.ID, store.RunFailed, err.Error())
 		return nil, http.StatusConflict, err
 	}
 	return run, http.StatusCreated, nil
+}
+
+// enqueueRun 把一条执行放进队里，而不是拒绝它。
+//
+// 落库时状态就是 queued，错误字段写的是「为什么在排」——这条记录从此刻起可查、
+// 可取消、可以等，和被拒绝（不留记录）是两件事。分片数先存下来：
+// 排队时还没建分片，轮到那一刻（哪怕跨了一次重启）得知道当初要几个。
+func (s *Server) enqueueRun(ctx context.Context, req startRunRequest, sc *store.Scenario,
+	spec model.Spec, vus, rps int, requester, project string, reason error) (*store.Run, int, error) {
+	run := &store.Run{
+		ScenarioID:   sc.ID,
+		ScenarioName: sc.Name,
+		Spec:         spec,
+		Status:       store.RunQueued,
+		Mode:         sc.Mode,
+		Env:          spec.Target.Env,
+		PlannedVUs:   vus,
+		PlannedRPS:   rps,
+		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
+		Actor:        requester,
+		ProjectID:    project,
+		Shards:       shardCount(req.Shards),
+		Error:        "排队中：" + reason.Error(),
+	}
+	if err := s.store.CreateRun(ctx, run); err != nil {
+		return nil, http.StatusInternalServerError, err
+	}
+	return run, http.StatusAccepted, nil
+}
+
+// shardCount 归一化分片数：请求没写就是 2。
+func shardCount(n int) int {
+	if n <= 0 {
+		return 2
+	}
+	return n
 }
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
@@ -538,11 +588,15 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 	}
 	shards, _ := s.store.ListShards(r.Context(), id)
 	insights, _ := s.store.ListInsights(r.Context(), id)
-	writeJSON(w, http.StatusOK, map[string]any{
+	view := map[string]any{
 		"run":      run,
 		"shards":   shards,
 		"insights": insights,
-	})
+	}
+	if q := s.queueView(r.Context(), run); q != nil {
+		view["queue"] = q
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) stopRun(w http.ResponseWriter, r *http.Request) {
@@ -553,6 +607,14 @@ func (s *Server) stopRun(w http.ResponseWriter, r *http.Request) {
 	graceful := req.Mode != "force"
 
 	id := r.PathValue("id")
+	// 排队中的执行没有分片可停，走「退出队列」：状态直接到 aborted，
+	// 后台扫队时会跳过它，不会轮到又把它拉起来。
+	if run, err := s.store.GetRun(r.Context(), id); err == nil && run.Status == store.RunQueued {
+		_ = s.store.SetRunStatus(r.Context(), id, store.RunAborted, "排队时被取消")
+		s.audit(r, "run.dequeue", id, "取消排队")
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": id, "mode": "dequeue"})
+		return
+	}
 	if err := s.orch.Stop(id, graceful); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return

@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS test_run (
     actor            TEXT NOT NULL DEFAULT 'unknown',
     -- project 是「这次执行算在哪个项目头上」：从场景继承，按项目配额靠它。
     project_id       TEXT NOT NULL DEFAULT 'default',
+    -- shards 是发起时要了几个分片：排队中的执行还没建分片，重启后要靠这个数把它拉起来。
+    shards           INTEGER NOT NULL DEFAULT 0,
     error            TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL,
     started_at       TEXT NOT NULL DEFAULT '',
@@ -228,6 +230,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		"test_run": {
 			`actor TEXT NOT NULL DEFAULT 'unknown'`,
 			`project_id TEXT NOT NULL DEFAULT 'default'`,
+			`shards INTEGER NOT NULL DEFAULT 0`,
 		},
 		"test_run_shard": {
 			`pid INTEGER NOT NULL DEFAULT 0`,

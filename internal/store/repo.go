@@ -138,7 +138,7 @@ func scanScenario(row interface{ Scan(...any) error }) (*Scenario, error) {
 
 const runCols = `id, scenario_id, scenario_name, spec_json, status, mode, env, planned_vus, planned_rps,
 	agent_count, conclusion, baseline_run_id, triggered_by, actor, error, created_at, started_at, ended_at,
-	project_id`
+	project_id, shards`
 
 // CreateRun 落一条执行记录。
 func (s *Store) CreateRun(ctx context.Context, r *Run) error {
@@ -161,10 +161,10 @@ func (s *Store) CreateRun(ctx context.Context, r *Run) error {
 		r.ProjectID = "default"
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ScenarioID, r.ScenarioName, marshalJSON(r.Spec, "{}"), string(r.Status), r.Mode, r.Env,
 		r.PlannedVUs, r.PlannedRPS, r.AgentCount, r.Conclusion, r.BaselineRunID, r.TriggeredBy, r.Actor, r.Error,
-		timeString(r.CreatedAt), "", "", r.ProjectID)
+		timeString(r.CreatedAt), "", "", r.ProjectID, r.Shards)
 	if err != nil {
 		return fmt.Errorf("store: create run: %w", err)
 	}
@@ -247,6 +247,57 @@ func (s *Store) SetRunStatus(ctx context.Context, id string, status RunStatus, e
 	}
 }
 
+// ListQueuedRuns 按进队顺序返回排队中的执行（先来先跑）。
+//
+// 用 created_at 排序而不是单独存一个入队时间：排队就是「这条执行从建出来到现在还没开始」，
+// 入队时刻本来就等于创建时刻，多存一列只多一处能对不上的地方。
+func (s *Store) ListQueuedRuns(ctx context.Context, limit int) ([]Run, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+runCols+` FROM test_run WHERE status = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
+		string(RunQueued), limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list queued runs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Run, 0, 8)
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// CountQueuedAhead 返回某条排队中的执行前面还有多少个在排队。
+//
+// 只数队列本身，不数正在跑的执行：正在跑的要等多久是估算，排队位置是可数的。
+// 位置给 0 表示它不在队列里（已经开始或不存在）。
+func (s *Store) CountQueuedAhead(ctx context.Context, runID string) (int, error) {
+	var created, id string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT created_at, id FROM test_run WHERE id = ? AND status = ?`, runID, string(RunQueued)).Scan(&created, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: count queued ahead: %w", err)
+	}
+	var n int
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM test_run WHERE status = ? AND (created_at < ? OR (created_at = ? AND id < ?))`,
+		string(RunQueued), created, created, id).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count queued ahead: %w", err)
+	}
+	return n, nil
+}
+
 // SetRunConclusion 写入结论与分片信息。
 func (s *Store) SetRunConclusion(ctx context.Context, id, conclusion string, agentCount int) error {
 	_, err := s.db.ExecContext(ctx,
@@ -260,10 +311,14 @@ func (s *Store) SetRunBaseline(ctx context.Context, id, baselineID string) error
 	return err
 }
 
-// ListActiveRuns 返回所有非终态执行，用于控制面重启后的接管。
+// ListActiveRuns 返回所有「在算力上占着槽位」的执行，用于配额计数和控制面重启后的接管。
+//
+// queued 不在其中：排队的执行一分负载都没发出去，占着配额会让队列自己把自己锁死；
+// 重启接管也不该把它当残留进程清理——它连分片都还没建。队列另有 ListQueuedRuns。
 func (s *Store) ListActiveRuns(ctx context.Context) ([]Run, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+runCols+` FROM test_run WHERE status NOT IN ('completed','failed','sync_failed','aborted','orphaned')
+		`SELECT `+runCols+` FROM test_run
+		 WHERE status NOT IN ('completed','failed','sync_failed','aborted','orphaned','queued')
 		 ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list active runs: %w", err)
@@ -289,7 +344,7 @@ func (s *Store) CountActiveRunsByActor(ctx context.Context, actor string) (int, 
 	var n int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM test_run
-		 WHERE actor=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned')`,
+		 WHERE actor=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned','queued')`,
 		actor).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: count active runs by actor: %w", err)
@@ -308,7 +363,7 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 	)
 	err := row.Scan(&r.ID, &r.ScenarioID, &r.ScenarioName, &specJSON, &status, &r.Mode, &r.Env,
 		&r.PlannedVUs, &r.PlannedRPS, &r.AgentCount, &r.Conclusion, &r.BaselineRunID, &r.TriggeredBy, &r.Actor,
-		&r.Error, &created, &started, &ended, &r.ProjectID)
+		&r.Error, &created, &started, &ended, &r.ProjectID, &r.Shards)
 	if err != nil {
 		return nil, err
 	}
@@ -590,7 +645,7 @@ func (s *Store) CountRunsSince(ctx context.Context, since time.Time) (int, error
 func (s *Store) CountActiveRunsByProject(ctx context.Context, project string) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM test_run WHERE project_id=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned')`,
+		`SELECT COUNT(*) FROM test_run WHERE project_id=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned','queued')`,
 		project).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("store: count active runs by project: %w", err)

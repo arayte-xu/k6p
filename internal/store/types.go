@@ -78,6 +78,8 @@ type Run struct {
 	// ProjectID 是这次执行算在哪个项目头上，从场景继承（场景改了项目，旧执行不变）。
 	// 按项目配额靠它：一个团队占满平台时，被挡的应该是这个团队。
 	ProjectID string
+	// Shards 是发起时要的分片数。排队中的执行还没建分片，重启后要靠它把队拉起来。
+	Shards    int
 	Error     string
 	CreatedAt time.Time
 	StartedAt *time.Time

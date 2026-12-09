@@ -35,6 +35,8 @@ func main() {
 	agents := flag.String("agents", "", "远程压测机列表，逗号分隔，形如 http://10.0.0.11:9090,http://10.0.0.12:9090")
 	maintain := flag.Duration("maintain", 6*time.Hour, "数据保留清理的间隔（仅在配置了保留期时生效）")
 	scheduleTick := flag.Duration("schedule-tick", 20*time.Second, "定时执行的检查间隔")
+	queueTick := flag.Duration("queue-tick", 2*time.Second, "排队执行的扫描间隔")
+	queueMaxWait := flag.Duration("queue-max-wait", 30*time.Minute, "排队最长等多久，超时即放弃（0 表示不限）")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -174,6 +176,15 @@ func main() {
 	srv := api.New(st, orch, version, k6Version, log)
 	// 定时执行：按 tick 看有没有到点的规则。没有规则时这一跳只花一次空查询。
 	srv.StartScheduler(ctx, *scheduleTick)
+	// 排队执行：配额满了选择排队的那批，靠这个循环在槽位空出来后接上。
+	// 队列存在库里，重启后自己会接着扫，不需要额外的恢复逻辑。
+	srv.SetQueue(api.QueueOptions{Tick: *queueTick, MaxWait: *queueMaxWait})
+	go srv.RunQueue(ctx)
+	if *queueMaxWait > 0 {
+		log.Info("queue enabled", "tick", queueTick.String(), "max_wait", queueMaxWait.String())
+	} else {
+		log.Info("queue enabled", "tick", queueTick.String(), "max_wait", "unlimited")
+	}
 
 	httpSrv := &http.Server{
 		Addr:              *addr,

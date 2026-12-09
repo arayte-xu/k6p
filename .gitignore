@@ -26,6 +26,8 @@ docker-data/
 *.db-shm
 *.db-wal
 runs/
+# Agent 在本机直跑时把分片作业写在当前目录
+k6p-shards/
 
 # os
 .DS_Store

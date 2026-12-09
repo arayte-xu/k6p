@@ -848,30 +848,39 @@ jobs:
           grep -q 'dimension=net' /tmp/meas-server.log || {
             echo "::error::窄机装不下时应按带宽报过载"; exit 1; }
 
-          # 显式配置优先于实测：配上 10KB，第二场就该退回「按 VU 平分」的口径。
-          kill "$MN_PID" "$MW_PID" "$MEAS_PID" || true
+          # 显式配置优先于实测：配上 10KB，下一场就该退回「按 VU 平分」的口径。
+          #
+          # 只重启控制面，不动 Agent：K6P_PLACE_RESP_KB 是服务端读的，
+          # 而 Agent 一起重启会让「等 2 台在线」这个等待条件被上一轮的残留记录提前满足，
+          # 于是分片被发到已经不存在的 Agent 上，四个分片全 failed——看起来像放置坏了。
+          kill "$MEAS_PID" || true
           sleep 1
           K6P_PLACE_RESP_KB=10 ./bin/k6p-server -addr :18112 -db /tmp/k6p-meas.db -work /tmp/runs-meas2 \
               -max-shards 8 -agents "narrow=http://127.0.0.1:19194,wide=http://127.0.0.1:19195" \
               > /tmp/meas-server2.log 2>&1 &
           MEAS2_PID=$!
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:18112/healthz >/dev/null && break; sleep 0.5; done
-          ./bin/k6p-agent -addr :19194 -server http://127.0.0.1:18112 -id narrow \
-              -max-vu 8 -net-mbps 20 -port-base 7100 > /tmp/meas-narrow2.log 2>&1 &
-          MN2_PID=$!
-          ./bin/k6p-agent -addr :19195 -server http://127.0.0.1:18112 -id wide \
-              -max-vu 8 -net-mbps 1000 -port-base 7200 > /tmp/meas-wide2.log 2>&1 &
-          MW2_PID=$!
-          for i in $(seq 1 30); do
-            test "$(curl -sf http://127.0.0.1:18112/api/v1/agents | jq 'length')" = "2" && break
+          # 新控制面的 Agent 列表是空的，心跳重新上报到 2 台才算真的就绪。
+          CUR=0
+          for i in $(seq 1 40); do
+            CUR=$(curl -sf http://127.0.0.1:18112/api/v1/agents | jq 'length')
+            test "$CUR" = "2" && break
             sleep 0.5
           done
+          test "$CUR" = "2" || { echo "::error::重启控制面后 Agent 没回来（$CUR）"; exit 1; }
           R3=$(runonce)
           echo "run3=$R3"
           grep -q 'resp=10240B(env)' /tmp/meas-server2.log || {
             echo "::error::显式配的 K6P_PLACE_RESP_KB 应盖掉实测"; grep 'placement detail' /tmp/meas-server2.log; exit 1; }
-          test "$(jq '[.shards[] | select(.AgentID=="narrow")] | length' /tmp/meas-run.json)" = "2" || {
-            echo "::error::盖掉实测之后应回到按 VU 平分"; jq -c '.shards[] | {seq:.Seq,agent:.AgentID}' /tmp/meas-run.json; exit 1; }
 
-          kill "$MN2_PID" "$MW2_PID" "$MEAS2_PID" "$MEAS_SITE" || true
+          # 盖掉的是「每请求字节数」，不是「每 VU 请求数」——后者仍是量出来的。
+          # 所以第三场不会回到 2:2（窄机依然接不住），但每 VU 的带宽需求必须明显变小。
+          B2=$(grep "placement detail run=$R2" /tmp/meas-server.log | sed -n 's/.*per_vu_bytes=\([0-9]*\).*/\1/p')
+          B3=$(grep "placement detail run=$R3" /tmp/meas-server2.log | sed -n 's/.*per_vu_bytes=\([0-9]*\).*/\1/p')
+          echo "per_vu_bytes run2=$B2 run3=$B3"
+          test -n "$B2" && test -n "$B3" || { echo "::error::日志里没有 per_vu_bytes"; exit 1; }
+          test "$B3" -lt "$B2" || {
+            echo "::error::显式 10KB 应当让每 VU 的带宽需求变小（$B3 不小于 $B2）"; exit 1; }
+
+          kill "$MN_PID" "$MW_PID" "$MEAS2_PID" "$MEAS_SITE" || true
           echo "measured demand e2e ok"

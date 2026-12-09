@@ -1026,8 +1026,9 @@ function renderReport(box, rep, cmp) {
         <div class="muted" style="font-size:12px;text-align:right">
           ${fmt(agg.shardsOk)}/${fmt(agg.shards)} 分片有数据 ·
           时长 ${fmtMs(agg.durationMs)} · p95 算法 ${esc(agg.p95Method || '-')}
-          <div style="margin-top:8px">
+          <div style="margin-top:8px;display:flex;gap:6px;justify-content:flex-end">
             <a class="btn" href="/api/v1/runs/${encodeURIComponent(rep.runId)}/export${t ? '?token=' + encodeURIComponent(t) : ''}" target="_blank" rel="noopener">导出 Markdown</a>
+            <a class="btn" href="/api/v1/runs/${encodeURIComponent(rep.runId)}/export?format=html${t ? '&token=' + encodeURIComponent(t) : ''}" rel="noopener">导出 HTML</a>
           </div>
         </div>
       </div>

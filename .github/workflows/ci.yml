@@ -55,8 +55,16 @@ jobs:
 
       - name: 跑一次压测，结论应为达标
         run: |
-          ./bin/k6p run -f docs/examples/local-smoke.json -shards 2 --timeout 5m
+          ./bin/k6p run -f docs/examples/local-smoke.json -shards 2 --timeout 5m -html /tmp/report.html
           echo "exit=$?"
+          test -s /tmp/report.html
+          grep -q "k6p 报告" /tmp/report.html
+
+      - name: 上传离线报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6p-report
+          path: /tmp/report.html
 
       - name: 控制面与 Agent 起来后能互相看见
         run: |

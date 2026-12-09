@@ -39,7 +39,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 分片计划 | ✅ | 六种 executor 的切分规则 + 容量反算（带宽 / 端口 / CPU 取最紧） |
 | 执行编排 | ✅ | 多分片并行、`--paused` 启动、T0 统一 unpause、盯盘、graceful stop |
 | 跨分片聚合 | ✅ | 计数合并、CDF 加权分位、全局 threshold 复算、缺失分片降级 |
-| 报告 | ✅ | 结论先行，含阈值明细与接口维度；可导出 Markdown 贴进 PR |
+| 报告 | ✅ | 结论先行，含阈值明细与接口维度；可导出 Markdown 贴进 PR，或导出单文件 HTML 存档 |
 | 基线对比 | ✅ | 与同场景上一次执行对齐，p95/p99 涨 20%、吞吐跌 10%、错误率涨 1pp 判为回退 |
 | HTTP API + 控制台 | ✅ | 场景 CRUD、发起、SSE 实时曲线、报告、基线对比、Agent 列表、审计 |
 | 分布式 Agent | ✅ | 心跳注册、任务下发、远程分片与本地同构（`ShardHandle`） |
@@ -54,6 +54,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 长稳（soak）判据 | ✅ | 客户端 p95 时间线算漂移、斜率、变异系数，判 stable / degrading / noisy |
 | 拐点检测 | ✅ | 同一条时间线上找突变时刻，渐变（线性爬升）不报，拐点标在压力曲线上 |
 | 历史趋势 | ✅ | 同场景最近若干次执行按 p95 排一条线，识别单次突变与缓慢爬升 |
+| 离线 HTML 报告 | ✅ | 单文件、零外链、内联 SVG 曲线，双击就看；CI 可当 artifact 存档 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -66,7 +67,7 @@ internal/model        同 pkg/model，领域模型单一来源
 internal/compiler     TestSpec -> k6 脚本（确定性模板，非 LLM）
 internal/engine       分片计划、k6 进程、编排、远程 Agent、事件总线
 internal/metrics      跨分片合并、分位插值、threshold 复算
-internal/report       结论先行报告、基线对比、Markdown 导出
+internal/report       结论先行报告、基线对比、Markdown / 离线 HTML 导出
 internal/store        SQLite 存储
 internal/api          HTTP 接口
 internal/ai           TestSpec 生成与报告解读
@@ -283,6 +284,26 @@ curl -s localhost:8080/api/v1/scenarios/<id>/trend | jq '.verdict, .summary'
 报告次次「达标」，人却感觉系统在变慢。基线用中位数并排除最新一次自身，避免自己污染自己；
 只统计 `completed` 的执行——`aborted` 的 p95 只覆盖停止前一段，混进来会出现假断崖。
 
+## 把报告发给不看平台的人
+
+Markdown 在聊天窗口里会散架，截图又不能点。平台做了一份**单文件 HTML 报告**：
+CSS 内联、曲线是手写 SVG，没有任何外链和脚本，双击就能开，邮件附件也能带走。
+
+```bash
+# 控制台报告页右上角有「导出 HTML」按钮
+curl -sO "localhost:8080/api/v1/runs/<id>/export?format=html"
+
+# CI 里顺手存档，再作为 artifact 传走
+k6p run -f spec.json -html report.html
+```
+
+报告包含结论、KPI、压力曲线、拐点、长稳判定、阈值复算、接口维度、基线对比、观测归因——
+有哪段数据就出哪段，短测不会硬凑出「长稳稳定性」这种空段落。
+
+曲线是**上下两条带**（上 RPS、下 p95），不是叠在一个坐标系里：req/s 和 ms 量纲差得远，
+放一起无论怎么归一化都会互相压住。两条带各自铺满自身量程、共用横轴，看的是
+「同一时刻两件事怎么变」，不是绝对值对比。拐点用竖线标在图上。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -316,7 +337,7 @@ GET    /api/v1/runs/{id}/observe    只取服务端时间线与相关性
 GET    /api/v1/runs/{id}/timeline   客户端采样回放（RPS / p95）
 GET    /api/v1/scenarios/{id}/trend   同场景多次执行的走势与判定
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
-GET    /api/v1/runs/{id}/export     导出 Markdown（?format=json 回原始报告）
+GET    /api/v1/runs/{id}/export     导出报告（默认 Markdown；?format=html 离线单文件；?format=json 原始）
 GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
 GET    /api/v1/agents               压测机列表
 POST   /api/v1/estimate             容量反算
@@ -330,7 +351,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## 文档
 
-- [设计方案（完整，22 章）](docs/k6-platform-design.md)
+- [设计方案（完整，23 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

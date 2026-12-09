@@ -13,7 +13,6 @@ import (
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
-	"sort"
 )
 
 // ---------------------------------------------------------------- basic
@@ -485,40 +484,7 @@ func (s *Server) runTimeline(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	type point struct {
-		T   int64   `json:"t"`
-		RPS float64 `json:"rps"`
-		P95 float64 `json:"p95"`
-	}
-	// 同一次采样落多行，按时间戳合并成一个点给前端直接画。
-	idx := map[int64]*point{}
-	order := make([]int64, 0, len(samples))
-	for _, sm := range samples {
-		switch sm.Series {
-		case store.SeriesClientRPS, store.SeriesClientP95:
-		default:
-			continue
-		}
-		p, ok := idx[sm.TsMs]
-		if !ok {
-			p = &point{T: sm.TsMs}
-			idx[sm.TsMs] = p
-			order = append(order, sm.TsMs)
-		}
-		if sm.Series == store.SeriesClientRPS {
-			p.RPS = sm.Value
-		} else {
-			p.P95 = sm.Value
-		}
-	}
-	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
-
-	pts := make([]point, 0, len(order))
-	for _, ts := range order {
-		pts = append(pts, *idx[ts])
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"points": pts})
+	writeJSON(w, http.StatusOK, map[string]any{"points": report.BuildTimeline(samples)})
 }
 
 // compareRun 把本次执行和同场景上一次已完成的执行放在一起看。
@@ -571,10 +537,12 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	shards, _ := s.store.ListShards(r.Context(), id)
 	insights, _ := s.store.ListInsights(r.Context(), id)
 	rep := report.Build(run, shards, insights)
+	var timeline []report.TimelinePoint
 	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 		rep.ChangePoint = report.BuildChangePoint(samples)
+		timeline = report.BuildTimeline(samples)
 	}
 
 	if r.URL.Query().Get("format") == "json" {
@@ -583,6 +551,15 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cmp := s.comparisonFor(r.Context(), run)
+
+	// 离线 HTML：单文件、无外链，发给不看平台的人。
+	if r.URL.Query().Get("format") == "html" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.html"`, run.ID))
+		_, _ = w.Write([]byte(report.HTML(rep, cmp, timeline)))
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.md"`, run.ID))
 	_, _ = w.Write([]byte(report.Markdown(rep, cmp)))

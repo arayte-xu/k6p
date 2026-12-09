@@ -21,6 +21,11 @@
 logs/
 tmp/
 docker-data/
+# 默认 -db 是工作目录下的 k6p.db，本地直跑 server 会在这里落库
+*.db
+*.db-shm
+*.db-wal
+runs/
 
 # os
 .DS_Store

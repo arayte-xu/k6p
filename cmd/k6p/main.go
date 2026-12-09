@@ -63,6 +63,7 @@ run 选项:
   -shards int        分片数（默认 1）
   -base-url string   覆盖 target.baseUrl
   -json              以 JSON 输出完整报告
+  -html path         额外写一份离线 HTML 报告（单文件，可直接存档/转发）
   -timeout duration  整体超时（默认 30m）
   -keep              保留工作目录，便于排查
 
@@ -156,6 +157,7 @@ func cmdRun(args []string) int {
 	k6Bin := fs.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
 	approvedBy := fs.String("approved-by", "", "生产压测审批人（目标命中 K6P_PROD_HOSTS 时必填）")
 	ticket := fs.String("ticket", "", "生产压测工单号（同上）")
+	htmlOut := fs.String("html", "", "额外输出一份离线 HTML 报告到该路径（CI 存档用）")
 	_ = fs.Parse(args)
 
 	if *file == "" {
@@ -248,10 +250,23 @@ func cmdRun(args []string) int {
 	shardsRows, _ := st.ListShards(ctx, run.ID)
 	rep := report.Build(final, shardsRows, nil)
 	// CLI 也能看服务端观测：有 observe 配置时采样已在跑，这里只是读回来。
+	var timeline []report.TimelinePoint
 	if samples, err := st.ListSamples(ctx, run.ID); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 		rep.ChangePoint = report.BuildChangePoint(samples)
+		timeline = report.BuildTimeline(samples)
+	}
+
+	// CI 里典型用法：k6p run -f spec.json -html report.html，再把 report.html 当 artifact。
+	if *htmlOut != "" {
+		if err := os.WriteFile(*htmlOut, []byte(report.HTML(rep, nil, timeline)), 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "写 HTML 报告失败:", err)
+			return 2
+		}
+		if !*asJSON {
+			fmt.Printf("HTML 报告已写入 %s\n", *htmlOut)
+		}
 	}
 
 	if *asJSON {

@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS test_run (
     conclusion       TEXT NOT NULL DEFAULT '',
     baseline_run_id  TEXT NOT NULL DEFAULT '',
     triggered_by     TEXT NOT NULL DEFAULT 'ui',
+    -- actor 是「谁发起的」：与人手点、cron、CLI 无关，是人的身份。
+    -- 按人配额和执行归属都靠它，老库由 migrate 补列。
+    actor            TEXT NOT NULL DEFAULT 'unknown',
     error            TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL,
     started_at       TEXT NOT NULL DEFAULT '',
@@ -198,6 +201,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	// CREATE TABLE IF NOT EXISTS 只能覆盖新库；老库新增的列要单独补。
 	// 按「缺什么补什么」做，重复启动是幂等的。
 	added := map[string][]string{
+		"test_run": {
+			`actor TEXT NOT NULL DEFAULT 'unknown'`,
+		},
 		"test_run_shard": {
 			`pid INTEGER NOT NULL DEFAULT 0`,
 			`control_addr TEXT NOT NULL DEFAULT ''`,

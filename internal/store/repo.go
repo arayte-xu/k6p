@@ -114,7 +114,7 @@ func scanScenario(row interface{ Scan(...any) error }) (*Scenario, error) {
 // ---------------------------------------------------------------- run
 
 const runCols = `id, scenario_id, scenario_name, spec_json, status, mode, env, planned_vus, planned_rps,
-	agent_count, conclusion, baseline_run_id, triggered_by, error, created_at, started_at, ended_at`
+	agent_count, conclusion, baseline_run_id, triggered_by, actor, error, created_at, started_at, ended_at`
 
 // CreateRun 落一条执行记录。
 func (s *Store) CreateRun(ctx context.Context, r *Run) error {
@@ -130,10 +130,13 @@ func (s *Store) CreateRun(ctx context.Context, r *Run) error {
 	if r.TriggeredBy == "" {
 		r.TriggeredBy = "ui"
 	}
+	if r.Actor == "" {
+		r.Actor = "unknown"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ScenarioID, r.ScenarioName, marshalJSON(r.Spec, "{}"), string(r.Status), r.Mode, r.Env,
-		r.PlannedVUs, r.PlannedRPS, r.AgentCount, r.Conclusion, r.BaselineRunID, r.TriggeredBy, r.Error,
+		r.PlannedVUs, r.PlannedRPS, r.AgentCount, r.Conclusion, r.BaselineRunID, r.TriggeredBy, r.Actor, r.Error,
 		timeString(r.CreatedAt), "", "")
 	if err != nil {
 		return fmt.Errorf("store: create run: %w", err)
@@ -231,6 +234,22 @@ func (s *Store) ListActiveRuns(ctx context.Context) ([]Run, error) {
 	return out, rows.Err()
 }
 
+// CountActiveRunsByActor 数某个人当前有几个执行在跑。
+//
+// 按人的配额要用它：全局上限回答「平台能不能再吃下一次」，
+// 这个回答「这个人是不是已经把平台占住了」。
+func (s *Store) CountActiveRunsByActor(ctx context.Context, actor string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM test_run
+		 WHERE actor=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned')`,
+		actor).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count active runs by actor: %w", err)
+	}
+	return n, nil
+}
+
 func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 	var (
 		r        Run
@@ -241,7 +260,7 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 		ended    string
 	)
 	err := row.Scan(&r.ID, &r.ScenarioID, &r.ScenarioName, &specJSON, &status, &r.Mode, &r.Env,
-		&r.PlannedVUs, &r.PlannedRPS, &r.AgentCount, &r.Conclusion, &r.BaselineRunID, &r.TriggeredBy,
+		&r.PlannedVUs, &r.PlannedRPS, &r.AgentCount, &r.Conclusion, &r.BaselineRunID, &r.TriggeredBy, &r.Actor,
 		&r.Error, &created, &started, &ended)
 	if err != nil {
 		return nil, err
@@ -512,6 +531,28 @@ func (s *Store) CountRunsSince(ctx context.Context, since time.Time) (int, error
 		var s string
 		if err := rows.Scan(&s); err != nil {
 			return 0, fmt.Errorf("store: count runs since: %w", err)
+		}
+		if t := parseTime(s); t != nil && !t.Before(since) {
+			n++
+		}
+	}
+	return n, rows.Err()
+}
+
+// CountRunsSinceByActor 数某个人从 since 起发起了几次（按人配额的「今天第几次」）。
+// 时间比较同 CountRunsSince：读出来在 Go 里比，不在 SQL 里比字符串。
+func (s *Store) CountRunsSinceByActor(ctx context.Context, actor string, since time.Time) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT created_at FROM test_run WHERE actor=?`, actor)
+	if err != nil {
+		return 0, fmt.Errorf("store: count runs since by actor: %w", err)
+	}
+	defer rows.Close()
+
+	n := 0
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return 0, fmt.Errorf("store: count runs since by actor: %w", err)
 		}
 		if t := parseTime(s); t != nil && !t.Before(since) {
 			n++

@@ -351,12 +351,32 @@ type startRunRequest struct {
 	Shards      int    `json:"shards"`
 	BaseURL     string `json:"baseUrl"`
 	TriggeredBy string `json:"triggeredBy"`
+	// Actor 是「谁发起的」。HTTP 入口从 X-K6P-Actor 头取，调度器固定写 scheduler。
+	// 它决定执行记录的归属，也决定按人配额算在谁头上。
+	Actor string `json:"actor"`
 	// 生产目标的审批凭据，只在目标命中生产清单时才需要。
 	// 默认要两位不同的人（K6P_PROD_APPROVALS 可调），且发起人不能给自己批。
 	Approvers  []string `json:"approvers"`
 	ApprovedBy string   `json:"approvedBy"`
 	Ticket     string   `json:"ticket"`
 	Reason     string   `json:"reason"`
+}
+
+// resolveActor 决定这次发起算在谁头上。
+//
+// 优先 X-K6P-Actor（控制台与 CLI 都会带）；没带时退回 triggeredBy——老调用方习惯把
+// 发起人写在 triggeredBy 里（CLI 的 -requester 就是这么传的），直接按 "anonymous" 处理
+// 会让「自己批自己」这类检查在升级后静默失效。
+func resolveActor(r *http.Request, triggeredBy string) string {
+	if v := strings.TrimSpace(r.Header.Get("X-K6P-Actor")); v != "" {
+		return v
+	}
+	v := strings.TrimSpace(triggeredBy)
+	switch strings.ToLower(v) {
+	case "", "ui", "web", "console", "cli", "api", "schedule", "scheduler":
+		return "anonymous"
+	}
+	return v
 }
 
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
@@ -368,6 +388,9 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	if req.ScenarioID == "" {
 		writeErr(w, http.StatusBadRequest, "scenarioId is required")
 		return
+	}
+	if req.Actor == "" {
+		req.Actor = resolveActor(r, req.TriggeredBy)
 	}
 
 	run, status, err := s.startScenarioRun(r.Context(), req)
@@ -419,7 +442,9 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 	}
 
 	// 生产准入：命中 K6P_PROD_HOSTS 时，必须 spec.allowProdTest + 双人审批同时到。
-	requester := defaultStr(req.TriggeredBy, "ui")
+	// 这里的 requester 必须是「人」，不能用 triggeredBy（那是 ui/cli/schedule）：
+	// 双人复核挡的是「同一个人自己批自己」，拿流程名去比永远不相等，等于没挡。
+	requester := defaultStr(req.Actor, defaultStr(req.TriggeredBy, "ui"))
 	if err := s.policy.CheckTarget(&spec, &policy.Approval{
 		Approvers:  req.Approvers,
 		ApprovedBy: req.ApprovedBy,
@@ -431,7 +456,7 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 
 	// 配额：同时进行中的执行数、当天次数、单次 VU。放在建 run 之前，
 	// 被挡下的请求不该在库里留下一条 failed 记录——那不是执行失败，是没开始。
-	if err := s.checkQuota(ctx, plan.TotalVUs); err != nil {
+	if err := s.checkQuota(ctx, requester, plan.TotalVUs); err != nil {
 		return nil, http.StatusTooManyRequests, err
 	}
 
@@ -443,7 +468,8 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 		Env:          spec.Target.Env,
 		PlannedVUs:   plan.TotalVUs,
 		PlannedRPS:   plan.TotalRPS,
-		TriggeredBy:  requester,
+		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
+		Actor:        requester,
 	}
 	if err := s.store.CreateRun(ctx, run); err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -829,32 +855,52 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
-// checkQuota 统计当前用量并交给 quota.Limits 判定。
+// quotaUsage 统计一次发起时的用量：全局两项 + 按人两项。
 // 统计失败不拦人：配额是保护，不是单点故障——数据库读不出来时宁可放行也不要全站停摆。
-func (s *Server) checkQuota(ctx context.Context, vus int) error {
+func (s *Server) quotaUsage(ctx context.Context, actor string, vus int) quota.Usage {
+	active, _ := s.store.ListActiveRuns(ctx)
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	todayRuns, _ := s.store.CountRunsSince(ctx, today)
+
+	u := quota.Usage{Active: len(active), Today: todayRuns, VUs: vus, Actor: actor}
+	if actor != "" {
+		u.ActorActive, _ = s.store.CountActiveRunsByActor(ctx, actor)
+		u.ActorToday, _ = s.store.CountRunsSinceByActor(ctx, actor, today)
+	}
+	return u
+}
+
+// checkQuota 统计当前用量并交给 quota.Limits 判定。
+func (s *Server) checkQuota(ctx context.Context, actor string, vus int) error {
 	if s.quota == (quota.Limits{}) {
 		return nil
 	}
-	active, _ := s.store.ListActiveRuns(ctx)
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	todayRuns, _ := s.store.CountRunsSince(ctx, today)
-	return s.quota.Check(len(active), todayRuns, vus)
+	return s.quota.Check(s.quotaUsage(ctx, actor, vus))
 }
 
 // quotaSnapshot 给前端一份「当前用量 + 上限」。上限为 0 表示不限。
-func (s *Server) quotaSnapshot(ctx context.Context) map[string]any {
-	active, _ := s.store.ListActiveRuns(ctx)
-	now := time.Now()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	todayRuns, _ := s.store.CountRunsSince(ctx, today)
-	return map[string]any{
-		"active":    len(active),
+// actor 非空时额外给「我的」两项：全局还剩多少是一回事，我还能不能再跑是另一回事。
+func (s *Server) quotaSnapshot(ctx context.Context, actor string) map[string]any {
+	u := s.quotaUsage(ctx, actor, 0)
+	out := map[string]any{
+		"active":    u.Active,
 		"maxActive": s.quota.MaxActive,
-		"today":     todayRuns,
+		"today":     u.Today,
 		"maxDaily":  s.quota.MaxDaily,
 		"maxVUs":    s.quota.MaxVUs,
+		"perUser":   s.quota.Scoped(),
 	}
+	if actor != "" {
+		out["actor"] = actor
+		out["mine"] = map[string]any{
+			"active":    u.ActorActive,
+			"maxActive": s.quota.MaxActivePerActor,
+			"today":     u.ActorToday,
+			"maxDaily":  s.quota.MaxDailyPerActor,
+		}
+	}
+	return out
 }
 
 // getPolicy 把当前生效的准入策略告诉前端，方便在界面上提示「生产保护已开启」。
@@ -865,7 +911,7 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		// 前端据此提示「还需要几个审批人」，别让人填一个就被拒。
 		"prodApprovals": s.policy.ProdApprovals,
 		// 配额现状给首页显示「进行中 1/4 · 今日 3/20」。
-		"quota": s.quotaSnapshot(r.Context()),
+		"quota": s.quotaSnapshot(r.Context(), actorOf(r)),
 		// 保留期按天给，0 表示永久保留；前端只在这条开了的时候显示。
 		"retention": map[string]int{
 			"runs":    int(s.retention.Runs.Hours() / 24),

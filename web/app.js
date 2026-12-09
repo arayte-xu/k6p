@@ -24,10 +24,18 @@ function token() {
   try { return localStorage.getItem('k6p.token') || ''; } catch (e) { return ''; }
 }
 
+/* 「我是谁」：控制台没有登录体系，身份是自报的，存在 localStorage。
+   它决定执行记录算在谁头上、按人配额算给谁——不是鉴权，别拿它当权限。 */
+function actor() {
+  try { return localStorage.getItem('k6p.actor') || ''; } catch (e) { return ''; }
+}
+
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   const t = token();
   if (t) headers['Authorization'] = 'Bearer ' + t;
+  const who = actor();
+  if (who) headers['X-K6P-Actor'] = who;
   const res = await fetch(path, { ...opts, headers });
   const text = await res.text();
   let data = null;
@@ -313,6 +321,18 @@ async function renderDash() {
     quotaItems.push(`<span class="tag ${q.today >= q.maxDaily ? 'doubtful' : 'pass'}">今日 ${q.today}/${q.maxDaily}</span>`);
   }
   if (q.maxVUs) quotaItems.push(`<span class="tag pass">单次 ≤ ${q.maxVUs} VU</span>`);
+  // 按人配额：全局还剩多少是一回事，我还能不能再跑是另一回事。
+  // 只有真的配了才显示，否则「我 0/不限」会占满一行还什么都说明不了。
+  const mine = q.mine || {};
+  if (q.perUser && q.actor) {
+    const who = esc(q.actor);
+    if (mine.maxActive) {
+      quotaItems.push(`<span class="tag ${mine.active >= mine.maxActive ? 'doubtful' : 'pass'}">${who} 进行中 ${mine.active}/${mine.maxActive}</span>`);
+    }
+    if (mine.maxDaily) {
+      quotaItems.push(`<span class="tag ${mine.today >= mine.maxDaily ? 'doubtful' : 'pass'}">${who} 今日 ${mine.today}/${mine.maxDaily}</span>`);
+    }
+  }
 
   app.innerHTML = `
     <div class="grid cols-4" style="margin-bottom:16px">
@@ -737,6 +757,14 @@ async function startRunDialog(scenarioId) {
 
 /* ------------------------------------------------------------------ 执行 */
 
+/* triggeredLabel：只在不是人手点的时候补一个后缀（定时 / CLI），
+   人手发起是最常见的情况，标出来只是噪音。 */
+function triggeredLabel(by) {
+  if (by === 'schedule') return ' <span class="tag">定时</span>';
+  if (by === 'cli') return ' <span class="tag">CLI</span>';
+  return '';
+}
+
 async function renderRuns() {
   app.innerHTML = `<div class="muted">加载中…</div>`;
   try {
@@ -751,12 +779,13 @@ async function renderRuns() {
       <h3>执行记录</h3>
       ${state.runs.length === 0 ? `<div class="muted">还没有执行。</div>` : `
       <table>
-        <thead><tr><th>ID</th><th>场景</th><th>状态</th><th>结论</th><th>VUs</th><th>RPS</th><th>开始</th></tr></thead>
+        <thead><tr><th>ID</th><th>场景</th><th>发起人</th><th>状态</th><th>结论</th><th>VUs</th><th>RPS</th><th>开始</th></tr></thead>
         <tbody>
           ${state.runs.map(r => `
             <tr>
               <td class="mono"><a href="#/run/${esc(r.ID)}">${esc(r.ID.slice(0, 10))}</a></td>
               <td>${esc(r.ScenarioName)}</td>
+              <td class="muted">${esc(r.Actor || '-')}${triggeredLabel(r.TriggeredBy)}</td>
               <td>${statusTag(r.Status)}</td>
               <td>${conclusionText(r.Conclusion)}</td>
               <td class="num">${fmt(r.PlannedVUs)}</td>
@@ -1490,7 +1519,30 @@ async function pollHealth() {
   }
 }
 
+/* 「我是谁」按钮：点一下改名字。没有登录体系，身份是自报的——它只决定账算在谁头上。 */
+function bindActor() {
+  const btn = document.getElementById('actor-btn');
+  if (!btn) return;
+  const paint = () => {
+    const who = actor();
+    btn.textContent = who ? who : '未署名';
+    btn.className = 'pill' + (who ? ' ok' : '');
+    btn.title = who
+      ? `当前身份：${who}（点一下修改）。执行记录和按人配额都算在这个名字上`
+      : '点一下填名字：执行记录会算在你头上，按人配额也按它计';
+  };
+  btn.onclick = () => {
+    const v = window.prompt('你的名字（执行记录与按人配额按它计算，留空则算 anonymous）：', actor());
+    if (v == null) return;
+    try { localStorage.setItem('k6p.actor', v.trim()); } catch (e) { /* 隐私模式忽略 */ }
+    paint();
+    route(parseHash().view, parseHash().id);
+  };
+  paint();
+}
+
 (async function boot() {
+  bindActor();
   await pollHealth();
   setInterval(pollHealth, 20000);
   const { view, id } = parseHash();

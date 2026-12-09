@@ -175,6 +175,9 @@ func (s *Server) tickSchedules(ctx context.Context, now time.Time) (started, fai
 			Shards:      sch.Shards,
 			BaseURL:     sch.BaseURL,
 			TriggeredBy: sch.TriggeredBy,
+			// 归属算在这条规则头上（schedule:<id>）：按人配额不该因为「是 cron 发的」就绕过去，
+			// 但也不该让几条互不相干的规则挤在同一个「scheduler」桶里互相挡。
+			Actor: "schedule:" + sch.ID,
 		})
 		if rerr != nil {
 			failed++

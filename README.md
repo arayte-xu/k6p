@@ -62,7 +62,8 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 场景模板库 | ✅ | 六个内置模板（登录下单 / CRUD / 阶梯 / 长稳 / 尖峰 / 静态站），都过了校验、编译与空跑 |
 | 密钥库 | ✅ | spec 只写 `secretRef`，密钥在控制面解析后注入 k6；解析不到就拒绝发起，不带着空密钥打 |
 | 采样重建 | ✅ | 摘要缺失（被中止 / 控制面被杀）时用实时采样推算 KPI，全链路标「估算」且不参与判定 |
-| 配额 | ✅ | 同时进行中 / 当天次数 / 单次 VU 三条上限，越界 429 且不落库；默认不限 |
+| 配额 | ✅ | 全局三条 + **按人**两条（进行中 / 当天），越界 429 且不落库、提示带变量名；默认不限 |
+| 执行归属 | ✅ | 每条执行记 `actor`（`X-K6P-Actor` / `K6P_ACTOR` / 调度器），列表显示发起人；老库自动补列 |
 | 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 定时执行 | ✅ | 五字段 cron 到点自动发起，与人手发起同一套准入/配额/落库；生产目标不许定时 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
@@ -154,6 +155,9 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_MAX_ACTIVE_RUNS` | 同时进行中的执行数上限，默认 0（不限） |
 | `K6P_MAX_DAILY_RUNS` | 当天发起的执行数上限，默认 0（不限） |
 | `K6P_MAX_VUS_PER_RUN` | 单次执行的总 VU 上限，默认 0（不限） |
+| `K6P_MAX_ACTIVE_RUNS_PER_USER` | **同一个人**同时进行中的执行数上限，默认 0（不限） |
+| `K6P_MAX_DAILY_RUNS_PER_USER` | **同一个人**当天发起的执行数上限，默认 0（不限） |
+| `K6P_ACTOR` | CLI 的默认发起人（没传 `-requester` 时用它），也是执行归属人 |
 | `K6P_RETAIN_RUN_DAYS` | 终态执行（含分片 / 洞察 / 时间线）保留天数，默认 0（永久） |
 | `K6P_RETAIN_SAMPLE_DAYS` | 只保留这么久的采样时间线，默认 0（永久） |
 | `K6P_RETAIN_AUDIT_DAYS` | 审计日志保留天数，默认 0（永久） |
@@ -650,6 +654,43 @@ level=INFO msg="retention: cleaned" runs=1 samples=61 audit=1
 
 ![定时执行](docs/assets/ui-schedules.png)
 
+## 额度算在谁头上：一个人不该能把平台占满
+
+全局配额只回答「平台还能不能再吃一次」。它管不住这样一幕：同事 A 连开四个 500 VU 的执行，
+B 点发起时被告知「已经有 4 个在跑，等一个跑完」——B 什么都没做错，但他要等 A。
+
+所以配额多了一层：**按人**。
+
+```bash
+K6P_MAX_ACTIVE_RUNS=10 \
+K6P_MAX_ACTIVE_RUNS_PER_USER=1 ./bin/k6p-server -addr :8080 -db k6p.db -work runs
+```
+
+```
+$ curl -s -X POST localhost:8080/api/v1/runs -H 'X-K6P-Actor: alice' -d '{"scenarioId":"scn_x"}'
+201 ...
+$ curl -s -X POST localhost:8080/api/v1/runs -H 'X-K6P-Actor: alice' -d '{"scenarioId":"scn_x"}'
+{"error":"alice 已经有 1 个执行在跑（每人上限 1），等自己的跑完；全局上限见 K6P_MAX_ACTIVE_RUNS，每人上限见 K6P_MAX_ACTIVE_RUNS_PER_USER"}
+$ curl -s -X POST localhost:8080/api/v1/runs -H 'X-K6P-Actor: bob'   -d '{"scenarioId":"scn_x"}'
+201 ...   # 全局还有额度，bob 不该被 alice 的用量挡住
+```
+
+身份从哪来：控制台右上角「未署名」点一下填名字（存本地），之后每个请求都带 `X-K6P-Actor`；
+CLI 用 `-requester` 或 `K6P_ACTOR`；定时规则的执行算在 `schedule:<规则 ID>` 自己头上。
+
+三条要点：
+
+1. **自报身份不是权限。** 没有登录体系，谁都能自称 alice。这一层挡的是「不知道还有别人在压」，
+   不是恶意——真要防恶意得先有账号体系。
+2. **每条执行都记归属人。** 执行列表多了「发起人」一列，定时发起的还会标一个「定时」标签：
+   「谁」和「怎么发起的」是两个字段，混在一起会出事（设计方案 §35.3 记了这次踩的坑）。
+3. **没填名字就是 anonymous**，它自己也有一份额度——不署名不等于免检。
+
+![执行归属](docs/assets/ui-actor-runs.png)
+
+概览的配额卡会同时显示全局和「我的」（`docs/assets/ui-actor-dash.png`）：
+全局还剩多少是一回事，我还能不能再跑是另一回事。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -678,7 +719,7 @@ POST   /api/v1/preflight            跑前预检（scenarioId 或 spec 二选一
 POST   /api/v1/dryrun               空跑：对内置假目标跑几次迭代，验脚本
 GET    /api/v1/templates            内置场景模板列表
 GET    /api/v1/templates/{id}       模板详情（完整 spec，可直接建场景）
-POST   /api/v1/runs                 发起执行
+POST   /api/v1/runs                 发起执行（可选 X-K6P-Actor 标身份）
 GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
 POST   /api/v1/runs/{id}/stop
@@ -706,13 +747,13 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，34 章）](docs/k6-platform-design.md)
+- [设计方案（完整，35 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、按人/按项目的多租户配额（当前只有全局限流）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、**按项目**的多租户配额（按人已有，见上文「额度算在谁头上」）
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

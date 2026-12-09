@@ -67,10 +67,13 @@ type Run struct {
 	Conclusion    string
 	BaselineRunID string
 	TriggeredBy   string
-	Error         string
-	CreatedAt     time.Time
-	StartedAt     *time.Time
-	EndedAt       *time.Time
+	// Actor 是发起的这个人（X-K6P-Actor / CLI -requester / 调度器）。
+	// 它和 TriggeredBy 不是一回事：TriggeredBy 说「怎么发起的」，Actor 说「谁」。
+	Actor     string
+	Error     string
+	CreatedAt time.Time
+	StartedAt *time.Time
+	EndedAt   *time.Time
 }
 
 // Schedule 是一条定时执行规则：某场景按 cron 表达式定期跑一次。

@@ -349,11 +349,16 @@ func cmdRun(args []string) int {
 		return 2
 	}
 	// 和生产环境同一套准入规则：CLI 不能绕过生产门禁。
+	// 身份优先 -requester，其次 K6P_ACTOR（CI 里通常用环境变量，避免每行命令都写一遍）。
+	who := *requester
+	if who == "" {
+		who = strings.TrimSpace(os.Getenv("K6P_ACTOR"))
+	}
 	pol := policy.FromEnv()
 	if err := pol.CheckTarget(spec, &policy.Approval{
 		Approvers: splitCSV(*approvers),
 		Ticket:    *ticket,
-	}, *requester); err != nil {
+	}, who); err != nil {
 		fmt.Fprintln(os.Stderr, "拒绝执行:", err)
 		return 2
 	}
@@ -383,6 +388,7 @@ func cmdRun(args []string) int {
 		Mode:         string(spec.Mode),
 		Env:          spec.Target.Env,
 		TriggeredBy:  "cli",
+		Actor:        who,
 	}
 	if err := st.CreateRun(ctx, run); err != nil {
 		fmt.Fprintln(os.Stderr, "创建执行失败:", err)

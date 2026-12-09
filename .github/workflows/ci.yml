@@ -358,4 +358,56 @@ jobs:
 
           kill "$PROD_PID" "$SCH_PID" || true
           echo "schedule e2e ok"
+      - name: 一个人不能把全局额度全占掉
+        run: |
+          # 全局 10 个、每人 1 个：alice 连开两次，第二次必须是她自己的上限在挡。
+          K6P_MAX_ACTIVE_RUNS=10 K6P_MAX_ACTIVE_RUNS_PER_USER=1 \
+          ./bin/k6p-server -addr :18102 -db /tmp/k6p-actor.db -work /tmp/runs-actor \
+              > /tmp/actor-server.log 2>&1 &
+          ACTOR_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18102/healthz >/dev/null && break; sleep 0.5; done
 
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/sch-scn.json \
+               http://127.0.0.1:18102/api/v1/scenarios > /tmp/actor-scn.json || {
+            echo "::error::建场景失败"; cat /tmp/actor-scn.json; exit 1; }
+          ASCN=$(jq -r '.ID // .id' /tmp/actor-scn.json)
+          BODY="{\"scenarioId\":\"$ASCN\",\"shards\":1}"
+
+          post() { # $1=actor
+            curl -s -o /tmp/actor-resp.json -w '%{http_code}' -X POST \
+                 -H 'Content-Type: application/json' -H "X-K6P-Actor: $1" \
+                 -d "$BODY" http://127.0.0.1:18102/api/v1/runs
+          }
+
+          C1=$(post alice)
+          test "$C1" = "201" || { echo "::error::alice 第一次应 201（$C1）"; cat /tmp/actor-resp.json; exit 1; }
+          C2=$(post alice)
+          cat /tmp/actor-resp.json; echo
+          test "$C2" = "429" || { echo "::error::alice 第二次应被按人配额挡下（$C2）"; exit 1; }
+          grep -q 'K6P_MAX_ACTIVE_RUNS_PER_USER' /tmp/actor-resp.json || {
+            echo "::error::提示没告诉人改哪个变量"; cat /tmp/actor-resp.json; exit 1; }
+          grep -q 'alice' /tmp/actor-resp.json || { echo "::error::提示没说是谁"; exit 1; }
+
+          # 全局还有额度，换个人就该放行——这正是按人配额的意义。
+          C3=$(post bob)
+          test "$C3" = "201" || { echo "::error::bob 不该被 alice 的用量挡住（$C3）"; cat /tmp/actor-resp.json; exit 1; }
+
+          curl -sf "http://127.0.0.1:18102/api/v1/runs?scenarioId=$ASCN" > /tmp/actor-runs.json
+          jq -c '.[] | {id:.ID,actor:.Actor,by:.TriggeredBy}' /tmp/actor-runs.json
+          test "$(jq '[.[] | select(.Actor=="bob")] | length' /tmp/actor-runs.json)" -ge 1 || {
+            echo "::error::bob 的执行没记上归属人"; cat /tmp/actor-runs.json; exit 1; }
+          # 归属人和「怎么发起的」是两件事，别混。
+          test "$(jq -r '[.[] | select(.Actor=="bob")][0].TriggeredBy' /tmp/actor-runs.json)" = "ui" || {
+            echo "::error::triggeredBy 被 actor 覆盖了"; exit 1; }
+
+          curl -sf -H 'X-K6P-Actor: alice' http://127.0.0.1:18102/api/v1/policy > /tmp/actor-pol.json
+          test "$(jq -r '.quota.mine.maxActive' /tmp/actor-pol.json)" = "1" || {
+            echo "::error::policy 没给「我的」上限"; cat /tmp/actor-pol.json; exit 1; }
+          test "$(jq -r '.quota.perUser' /tmp/actor-pol.json)" = "true" || { echo "::error::perUser 标记缺失"; exit 1; }
+
+          curl -sf http://127.0.0.1:18102/api/v1/audit > /tmp/actor-audit.json
+          test "$(jq '[.[] | select(.Action=="run.quota_denied")] | length' /tmp/actor-audit.json)" -ge 1 || {
+            echo "::error::被按人配额拒绝没有审计"; exit 1; }
+
+          kill "$ACTOR_PID" || true
+          echo "per-actor quota e2e ok"

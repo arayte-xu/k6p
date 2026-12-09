@@ -118,6 +118,9 @@ func main() {
 				if out[i].NetMbps == 0 {
 					out[i].NetMbps = a.NetMbps
 				}
+				if out[i].MemMB == 0 {
+					out[i].MemMB = a.MemMB
+				}
 			}
 			return out
 		})

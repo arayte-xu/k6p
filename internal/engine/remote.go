@@ -22,6 +22,7 @@ type AgentTarget struct {
 	ID       string `json:"id"`
 	URL      string `json:"url"`
 	CPUCores int    `json:"cpuCores,omitempty"`
+	MemMB    int    `json:"memMB,omitempty"`
 	NetMbps  int    `json:"netMbps,omitempty"`
 	MaxVU    int    `json:"maxVu,omitempty"`
 }

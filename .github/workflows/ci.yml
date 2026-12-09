@@ -565,3 +565,90 @@ jobs:
 
           kill "$PROJ_PID" || true
           echo "per-project quota e2e ok"
+      - name: VU 一样多，网卡差五十倍
+        run: |
+          # 两个 Agent 的 VU 容量一样（-max-vu 8），网卡一个 20Mbps、一个 1Gbps，
+          # 请求的是 200KB 的响应体。只看 VU 会平分 2:2；算上带宽应该是 1:3。
+          mkdir -p /tmp/k6p-big
+          head -c 200000 /dev/zero | tr '\0' 'x' > /tmp/k6p-big/big.bin
+          python3 -m http.server 18084 --directory /tmp/k6p-big > /tmp/k6p-big.log 2>&1 &
+          BIG_PID=$!
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:18084/big.bin -o /dev/null && break; sleep 0.5; done
+          test "$(curl -s http://127.0.0.1:18084/big.bin | wc -c)" = "200000" || {
+            echo "::error::大响应站点没起来"; exit 1; }
+
+          K6P_PLACE_RESP_KB=200 ./bin/k6p-server -addr :18108 -db /tmp/k6p-net.db -work /tmp/runs-net \
+              -max-shards 8 -agents "narrow=http://127.0.0.1:19192,wide=http://127.0.0.1:19193" \
+              > /tmp/net-server.log 2>&1 &
+          NET_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18108/healthz >/dev/null && break; sleep 0.5; done
+
+          ./bin/k6p-agent -addr :19192 -server http://127.0.0.1:18108 -id narrow \
+              -max-vu 8 -net-mbps 20 -port-base 6900 > /tmp/net-narrow.log 2>&1 &
+          NN_PID=$!
+          ./bin/k6p-agent -addr :19193 -server http://127.0.0.1:18108 -id wide \
+              -max-vu 8 -net-mbps 1000 -port-base 7000 > /tmp/net-wide.log 2>&1 &
+          NW_PID=$!
+          for i in $(seq 1 30); do
+            test "$(curl -sf http://127.0.0.1:18108/api/v1/agents | jq 'length')" = "2" && break
+            sleep 0.5
+          done
+          # 内存也要上报：0 会让内存维度整个退出判定，看起来「没报错」，其实什么都没查。
+          curl -sf http://127.0.0.1:18108/api/v1/agents > /tmp/net-agents.json
+          jq -c '.[] | {id:.ID,memMB:.MemMB,netMbps:.NetMbps,maxVu:.MaxVU}' /tmp/net-agents.json
+          test "$(jq '[.[] | select(.MemMB > 100)] | length' /tmp/net-agents.json)" = "2" || {
+            echo "::error::Agent 没上报内存"; cat /tmp/net-agents.json; exit 1; }
+
+          jq -n '{version:1,name:"大响应",target:{baseUrl:"http://127.0.0.1:18084",env:"local"},
+                  load:{model:"constant-vus",vus:8,duration:"5s"},
+                  flow:[{id:"root",method:"GET",path:"/big.bin",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/net-spec.json
+          jq -n --slurpfile s /tmp/net-spec.json '{name:"大响应", spec:$s[0]}' > /tmp/net-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/net-scn.json \
+               http://127.0.0.1:18108/api/v1/scenarios > /tmp/net-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/net-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/net-scn.out)
+
+          RUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                -d "{\"scenarioId\":\"$SCN\",\"shards\":4}" \
+                http://127.0.0.1:18108/api/v1/runs | jq -r '.ID // .id')
+          for i in $(seq 1 90); do
+            curl -sf "http://127.0.0.1:18108/api/v1/runs/$RUN" > /tmp/net-run.json
+            ST=$(jq -r '.run.Status' /tmp/net-run.json)
+            case "$ST" in completed|failed|canceled) break;; esac
+            sleep 1
+          done
+          jq -c '.shards[] | {seq:.Seq,agent:.AgentID,target:.Target,status:.Status}' /tmp/net-run.json
+          test "$ST" = "completed" || { echo "::error::大响应执行没跑完：$ST"; jq -c '.run.Error' /tmp/net-run.json; exit 1; }
+
+          test "$(jq '[.shards[] | select(.AgentID=="narrow")] | length' /tmp/net-run.json)" = "1" || {
+            echo "::error::带宽窄的机器应只拿 1 片（还按 VU 平分？）"; exit 1; }
+          test "$(jq '[.shards[] | select(.AgentID=="wide")] | length' /tmp/net-run.json)" = "3" || {
+            echo "::error::带宽宽的机器应拿 3 片"; exit 1; }
+          grep -q 'placement detail' /tmp/net-server.log || { echo "::error::没有按维度的明细"; exit 1; }
+          grep -q 'narrow=2VU' /tmp/net-server.log || { echo "::error::明细里没有 narrow 的用量"; exit 1; }
+          grep -q 'net=' /tmp/net-server.log || { echo "::error::明细里没有带宽占用"; exit 1; }
+
+          # 把两条网卡都换成 1Mbps：8VU × 200KB 的需求谁都装不下，必须按维度报出来。
+          kill "$NN_PID" "$NW_PID" || true
+          sleep 1
+          ./bin/k6p-agent -addr :19192 -server http://127.0.0.1:18108 -id narrow \
+              -max-vu 8 -net-mbps 1 -port-base 6900 > /tmp/net-narrow2.log 2>&1 &
+          NN2_PID=$!
+          ./bin/k6p-agent -addr :19193 -server http://127.0.0.1:18108 -id wide \
+              -max-vu 8 -net-mbps 1 -port-base 7000 > /tmp/net-wide2.log 2>&1 &
+          NW2_PID=$!
+          for i in $(seq 1 30); do
+            test "$(curl -sf http://127.0.0.1:18108/api/v1/agents | jq '[.[] | select(.NetMbps==1)] | length')" = "2" && break
+            sleep 0.5
+          done
+
+          RUN2=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                 -d "{\"scenarioId\":\"$SCN\",\"shards\":4}" \
+                 http://127.0.0.1:18108/api/v1/runs | jq -r '.ID // .id')
+          sleep 3
+          grep -q 'dimension=net' /tmp/net-server.log || {
+            echo "::error::带宽装不下时没按维度报过载"; tail -5 /tmp/net-server.log; exit 1; }
+
+          kill "$NN2_PID" "$NW2_PID" "$NET_PID" "$BIG_PID" || true
+          echo "bandwidth placement e2e ok"

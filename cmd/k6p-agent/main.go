@@ -38,6 +38,7 @@ func main() {
 	id := flag.String("id", "", "Agent ID，默认取主机名")
 	k6Bin := flag.String("k6", "", "k6 可执行文件路径")
 	portBase := flag.Int("port-base", 6565, "本机 k6 控制端口起始值；同一台机器跑多个 Agent 时用不同值避开撞车")
+	memMB := flag.Int("max-mem-mb", 0, "本机可给压测用的内存（MB）；0 表示读系统总内存")
 	flag.Parse()
 
 	if *id == "" {
@@ -49,6 +50,10 @@ func main() {
 	}
 	if *maxVU <= 0 {
 		*maxVU = runtime.NumCPU() * 300
+	}
+	if *memMB <= 0 {
+		// 探测不到就是 0：控制面会把内存维度当成「未知」，不参与放置。
+		*memMB = systemMemMB()
 	}
 	if *k6Bin != "" {
 		_ = os.Setenv("K6_BIN", *k6Bin)
@@ -71,6 +76,7 @@ func main() {
 		workDir:  *workDir,
 		netMbps:  *netMbps,
 		maxVU:    *maxVU,
+		memMB:    *memMB,
 		portBase: *portBase,
 		k6Ver:    k6Ver,
 		runner:   &engine.Runner{K6Path: k6Path},
@@ -118,7 +124,7 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 	}
 
-	log.Printf("k6p-agent %s started id=%s addr=%s k6=%s maxVU=%d", version, ag.id, *addr, k6Ver, *maxVU)
+	log.Printf("k6p-agent %s started id=%s addr=%s k6=%s maxVU=%d memMB=%d netMbps=%d", version, ag.id, *addr, k6Ver, *maxVU, *memMB, *netMbps)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("k6p-agent: %v", err)
 	}
@@ -132,6 +138,7 @@ type agent struct {
 	workDir string
 	netMbps int
 	maxVU   int
+	memMB   int
 	// portBase 是本机 k6 控制端口的起点。同一台机器上跑多个 Agent 时，
 	// 各自从 6565 起分配就会抢同一个端口——k6 bind 失败直接退出，
 	// 分片在 starting 就挂了，报告上却只是一次「执行失败」。
@@ -429,7 +436,7 @@ func (a *agent) heartbeatLoop(control string) {
 			"Hostname":      h,
 			"Labels":        a.labels,
 			"CPUCores":      runtime.NumCPU(),
-			"MemMB":         0,
+			"MemMB":         a.memMB,
 			"NetMbps":       a.netMbps,
 			"MaxVU":         a.maxVU,
 			"K6Versions":    []string{a.k6Ver},

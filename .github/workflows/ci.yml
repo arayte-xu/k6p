@@ -89,3 +89,10 @@ jobs:
           curl -sf http://127.0.0.1:8080/healthz
           curl -sf http://127.0.0.1:8080/api/v1/agents | tee /tmp/agents.json
           grep -q ci-agent /tmp/agents.json
+
+      - name: 内置模板应能被列出并拿到完整 spec
+        run: |
+          curl -sf http://127.0.0.1:8080/api/v1/templates > /tmp/templates.json
+          test "$(jq 'length' /tmp/templates.json)" -ge 4
+          curl -sf http://127.0.0.1:8080/api/v1/templates/rest-crud > /tmp/tpl.json
+          test "$(jq -r '.spec.flow | length' /tmp/tpl.json)" = "4"

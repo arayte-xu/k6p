@@ -74,6 +74,7 @@ func TestLiteralPrefix(t *testing.T) {
 		"/orders/${id}":      "/orders/",
 		"/":                  "/",
 		"/users/{{.id}}/pay": "/users/",
+		"/orders?page=1":     "/orders",
 		"":                   "/",
 	}
 	for in, want := range cases {
@@ -146,5 +147,45 @@ func TestRunDetectsScriptLoadFailure(t *testing.T) {
 	}
 	if !strings.Contains(res.Stderr, "could not") {
 		t.Errorf("stderr should carry k6's own words: %q", res.Stderr)
+	}
+}
+
+// 同一个路径模板被三个方法复用时（PUT/DELETE /items/${id}），只靠前缀会把三次请求
+// 全记给同一个步骤，另外两个永远「没走到」。方法必须参与匹配。
+func TestMatchByMethodWhenPrefixTies(t *testing.T) {
+	r := &recorder{}
+	r.add("GET", "/items/1")
+	r.add("PUT", "/items/1")
+	r.add("DELETE", "/items/1")
+
+	flow := []model.Step{
+		{ID: "read", Method: "GET", Path: "/items/${id}"},
+		{ID: "update", Method: "PUT", Path: "/items/${id}"},
+		{ID: "delete", Method: "DELETE", Path: "/items/${id}"},
+	}
+	got := r.match(flow)
+	for i, want := range []string{"read", "update", "delete"} {
+		if got[i].Hits != 1 {
+			t.Errorf("%s hits = %d, want 1", want, got[i].Hits)
+		}
+	}
+}
+
+// 步骤路径里写查询串是常态，但假目标收到的是 URL.Path（没有 ?page=1）。
+// 前缀连查询串一起比，就会得出「这一步一次都没走到」的错误结论。
+func TestMatchIgnoresQueryString(t *testing.T) {
+	r := &recorder{}
+	r.add("GET", "/orders")
+
+	flow := []model.Step{
+		{ID: "list", Method: "GET", Path: "/orders?page=1&size=20"},
+		{ID: "create", Method: "POST", Path: "/orders"},
+	}
+	got := r.match(flow)
+	if got[0].Hits != 1 {
+		t.Errorf("带查询串的步骤 hits = %d, want 1", got[0].Hits)
+	}
+	if got[1].Hits != 0 {
+		t.Errorf("POST 步骤 hits = %d, want 0", got[1].Hits)
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/store"
+	"github.com/arayte-xu/k6p/pkg/model"
 )
 
 func newTestServer(t *testing.T) http.Handler {
@@ -305,5 +306,51 @@ func TestDryRunUnsavedSpec(t *testing.T) {
 	}
 	if len(out.Steps) != 1 || out.Steps[0].Hits == 0 {
 		t.Fatalf("steps = %+v", out.Steps)
+	}
+}
+
+// 模板接口是只读的：它不该依赖 store 里有没有数据，也不该 404 一个内置模板。
+func TestTemplatesAPI(t *testing.T) {
+	h := newTestServer(t)
+
+	rec := do(t, h, http.MethodGet, "/api/v1/templates", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var list []struct {
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Steps int    `json:"steps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v (%s)", err, rec.Body.String())
+	}
+	if len(list) < 4 {
+		t.Fatalf("got %d templates, want at least 4", len(list))
+	}
+	if list[0].Name == "" || list[0].Steps == 0 {
+		t.Errorf("template summary is empty: %+v", list[0])
+	}
+
+	rec = do(t, h, http.MethodGet, "/api/v1/templates/"+list[0].ID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get %s: code=%d body=%s", list[0].ID, rec.Code, rec.Body.String())
+	}
+	var one struct {
+		ID   string     `json:"id"`
+		Spec model.Spec `json:"spec"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &one); err != nil {
+		t.Fatalf("decode one: %v", err)
+	}
+	if len(one.Spec.Flow) == 0 {
+		t.Error("template spec 里没有 flow")
+	}
+	if one.Spec.Target.BaseURL == "" {
+		t.Error("template spec 里没有 baseUrl")
+	}
+
+	if rec := do(t, h, http.MethodGet, "/api/v1/templates/no-such-template", nil); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown template: code=%d, want 404", rec.Code)
 	}
 }

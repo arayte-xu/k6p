@@ -59,6 +59,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | Agent 自愈 | ✅ | 压测机重启后按 `jobs.json` 收回上一轮的 k6；控制面发现分片 404 立即判失败，不再干等 |
 | 跑前预检 | ✅ | 编译 + 目标守卫 + 逐个接口真打一次 + 容量，几百毫秒回答「这次能不能跑」 |
 | 空跑（dryrun） | ✅ | 对内置假目标跑几次迭代，拿 k6 自己的解析器验脚本：表达式错、变量取空、步骤没走到一次全暴露 |
+| 场景模板库 | ✅ | 六个内置模板（登录下单 / CRUD / 阶梯 / 长稳 / 尖峰 / 静态站），都过了校验、编译与空跑 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -440,6 +441,31 @@ k6p dryrun -f bad.json
 控制台场景编辑页的「空跑一遍」同样用编辑器里的当前内容，接口 `POST /api/v1/dryrun`。
 它和预检是两件事，建议顺序是：预检（目标通不通）→ 空跑（脚本对不对）→ 发起。
 
+## 从模板开始，而不是从空 JSON 开始
+
+第一次写 TestSpec 的人最容易错的地方不是语法，是**判据**：只断言 200、只填 duration 不填
+preAllocatedVUs、写了 GET 却漏掉前面登录的 token 提取。这些错不会让脚本报错，只会让报告得出
+一个没人敢信的结论。
+
+所以场景列表页有一栏「从模板开始」，六个模板覆盖了日常会遇到的六种形状：
+
+| 模板 | 用途 | 值得抄的地方 |
+| --- | --- | --- |
+| `login-order` 登录下单主链路 | 最常见的链路型压测 | token 用 `extract` 串起来；断言里有「真的拿到 token」 |
+| `rest-crud` REST 增删改查闭环 | 写接口 | 四步共用 `${itemId}`；删掉自己不污染环境 |
+| `ramp-find-knee` 阶梯摸底 | 找拐点 | 每级都停留 2 分钟，让曲线稳定下来再看拐点 |
+| `soak-30m` 长稳 30 分钟 | 内存泄漏 / 连接泄漏 | constant-vus + 随机 think time，不是越大越好 |
+| `spike-flashsale` 秒杀尖峰 | 限流与恢复 | 落回 10 VU 还有 1 分钟，看恢复而不是只看峰值 |
+| `static-web` 静态站点首屏 | CDN / 网关基线 | 压的是连接和 TLS，不是业务逻辑 |
+
+点「用这个模板」只要填一个目标地址，负载模型、断言、SLO、熔断条件原样带过来——
+这些才是模板的价值，让人从零改反而容易改错。
+
+每个模板都是**被测过的**：仓库里的 `internal/templates/templates_test.go` 会逐个跑校验、编译，
+并且对着假目标真的空跑一遍，任何一个模板写错都会让 CI 红。模板不是「示例代码」，是能直接发起的东西。
+
+接口是只读的：`GET /api/v1/templates` 列表，`GET /api/v1/templates/{id}` 拿完整 spec。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -466,6 +492,8 @@ POST   /api/v1/validate             校验未保存的 TestSpec
 POST   /api/v1/compile              只编译不落库
 POST   /api/v1/preflight            跑前预检（scenarioId 或 spec 二选一）
 POST   /api/v1/dryrun               空跑：对内置假目标跑几次迭代，验脚本
+GET    /api/v1/templates            内置场景模板列表
+GET    /api/v1/templates/{id}       模板详情（完整 spec，可直接建场景）
 POST   /api/v1/runs                 发起执行
 GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
@@ -490,7 +518,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，27 章）](docs/k6-platform-design.md)
+- [设计方案（完整，28 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -499,7 +527,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 - **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程、多租户配额
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
-- ~~**P3** Spec 模式的 mock 干跑~~ 已完成（见上文「编译通过，脚本却跑不起来」）；场景模板库仍缺
+- ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）
 - ~~**P4** soak 判据、自动熔断~~ 已完成（见上文「自动熔断与长稳判据」）
 - ~~**P5** 崩溃恢复~~ 已完成（见上文「控制面被杀了怎么办」「压测机被杀了怎么办」）；跨机器接管仍缺
 

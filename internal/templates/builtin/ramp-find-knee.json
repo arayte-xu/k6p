@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "name": "阶梯摸底：找拐点",
+  "description": "按 0→20→50→100→200 RPS 逐级加压，让曲线自己暴露拐点。报告里的拐点检测会标出曲线开始离开线性的时刻。",
+  "mode": "stress",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "ramping-arrival-rate",
+    "startRate": 0,
+    "timeUnit": "1s",
+    "stages": [
+      { "duration": "1m", "target": 20 },
+      { "duration": "2m", "target": 20 },
+      { "duration": "1m", "target": 50 },
+      { "duration": "2m", "target": 50 },
+      { "duration": "1m", "target": 100 },
+      { "duration": "2m", "target": 100 },
+      { "duration": "1m", "target": 200 },
+      { "duration": "2m", "target": 200 }
+    ],
+    "preAllocatedVUs": 50,
+    "maxVUs": 500
+  },
+  "flow": [
+    {
+      "id": "list",
+      "method": "GET",
+      "path": "/api/v1/items?page=1&size=20",
+      "checks": [
+        { "name": "列表返回 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "detail",
+      "method": "GET",
+      "path": "/api/v1/items/1",
+      "checks": [
+        { "name": "详情返回 200", "expr": "r.status === 200" }
+      ]
+    }
+  ],
+  "thresholds": [
+    { "metric": "http_req_failed", "stat": "rate", "op": "<", "value": 0.02 },
+    { "metric": "http_req_duration", "stat": "p95", "op": "<", "value": 600 }
+  ],
+  "abort": {
+    "errorRate": 0.2,
+    "p95": 2000,
+    "consecutive": 3
+  }
+}

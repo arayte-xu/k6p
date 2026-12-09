@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "name": "秒杀尖峰",
+  "description": "平时 10 个 VU，开抢瞬间冲到 300，维持 30 秒再掉回来。看的是限流是否生效、队列是否堆积、掉下来之后能不能恢复——恢复比峰值更重要。",
+  "mode": "spike",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "ramping-vus",
+    "startVUs": 10,
+    "stages": [
+      { "duration": "1m", "target": 10 },
+      { "duration": "10s", "target": 300 },
+      { "duration": "30s", "target": 300 },
+      { "duration": "30s", "target": 10 },
+      { "duration": "1m", "target": 10 }
+    ]
+  },
+  "flow": [
+    {
+      "id": "detail",
+      "method": "GET",
+      "path": "/api/v1/items/1",
+      "checks": [
+        { "name": "详情 200 或限流 429", "expr": "r.status === 200 || r.status === 429" }
+      ]
+    },
+    {
+      "id": "grab",
+      "method": "POST",
+      "path": "/api/v1/orders",
+      "headers": { "Content-Type": "application/json" },
+      "body": { "sku": "flash-001", "qty": 1 },
+      "checks": [
+        { "name": "下单 2xx 或限流 429", "expr": "(r.status >= 200 && r.status < 300) || r.status === 429" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 1200,
+    "errorRate": 0.05
+  },
+  "abort": {
+    "errorRate": 0.5,
+    "p95": 5000,
+    "consecutive": 2,
+    "minRequests": 500
+  }
+}

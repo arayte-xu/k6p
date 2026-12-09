@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "静态站点首屏",
+  "description": "HTML 加两个静态资源，模拟浏览器打开一个页面。适合给 CDN / 网关 / 反向代理做基线，压的是连接与 TLS 握手而不是业务逻辑。",
+  "mode": "load",
+  "target": {
+    "baseUrl": "https://www.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "constant-vus",
+    "vus": 30,
+    "duration": "2m",
+    "thinkTime": { "type": "random", "min": 1, "max": 3 }
+  },
+  "flow": [
+    {
+      "id": "html",
+      "method": "GET",
+      "path": "/",
+      "checks": [
+        { "name": "首页 200", "expr": "r.status === 200" },
+        { "name": "有内容", "expr": "r.body.length > 0" }
+      ]
+    },
+    {
+      "id": "app-js",
+      "method": "GET",
+      "path": "/app.js",
+      "checks": [
+        { "name": "脚本 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "style-css",
+      "method": "GET",
+      "path": "/style.css",
+      "checks": [
+        { "name": "样式 200", "expr": "r.status === 200" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 300,
+    "errorRate": 0.001
+  }
+}

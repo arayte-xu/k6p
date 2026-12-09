@@ -237,9 +237,9 @@ func (r *recorder) snapshot() [][2]string {
 }
 
 // match 把收到的请求对回步骤。路径里可能带提取出来的变量（/orders/${id}），
-// 所以按「字面前缀」对齐。
+// 所以按「字面前缀」对齐；同前缀不同方法（PUT/DELETE /items/${id}）再靠方法区分。
 //
-// 每个请求只算给「最长匹配的那个步骤」：/orders 与 /orders/${id} 都能匹配
+// 每个请求只算给最匹配的那一个步骤：/orders 与 /orders/${id} 都能匹配
 // /orders/123，如果两个都记，计数会互相污染，看不出到底是哪一步没走到。
 func (r *recorder) match(flow []model.Step) []StepHit {
 	rows := r.snapshot()
@@ -251,14 +251,18 @@ func (r *recorder) match(flow []model.Step) []StepHit {
 	}
 
 	for _, row := range rows {
+		method := row[0]
 		p := strings.TrimSuffix(strings.SplitN(row[1], "?", 2)[0], "/")
 		if p == "" {
 			p = "/"
 		}
-		best, bestLen := -1, -1
+		best := -1
 		for i := range flow {
-			if strings.HasPrefix(p, prefixes[i]) && len(prefixes[i]) > bestLen {
-				best, bestLen = i, len(prefixes[i])
+			if !strings.HasPrefix(p, prefixes[i]) {
+				continue
+			}
+			if best < 0 || better(i, best, method, flow, prefixes) {
+				best = i
 			}
 		}
 		if best < 0 {
@@ -266,17 +270,30 @@ func (r *recorder) match(flow []model.Step) []StepHit {
 		}
 		out[best].Hits++
 		if out[best].Sample == "" {
-			out[best].Sample = row[0] + " " + row[1]
+			out[best].Sample = method + " " + row[1]
 		}
 	}
 	return out
 }
 
-// literalPrefix 取路径中第一个变量之前的字面部分，保留变量前那个分隔斜杠：
+// better 判断候选 a 是否比当前最优 b 更贴合这次请求：
+// 方法相同的优先，其次前缀更长。
+func better(a, b int, method string, flow []model.Step, prefixes []string) bool {
+	ma := strings.EqualFold(flow[a].Method, method)
+	mb := strings.EqualFold(flow[b].Method, method)
+	if ma != mb {
+		return ma
+	}
+	return len(prefixes[a]) > len(prefixes[b])
+}
+
+// literalPrefix 取路径中第一个变量（或查询串）之前的字面部分，保留变量前那个分隔斜杠：
 // /orders/${id} 的前缀是 /orders/，这样它和 /orders 就能区分开。
+//
+// 查询串必须切掉：假目标记录的是 URL.Path，不含 ?page=1，前缀连查询串一起比就永远匹配不上。
 func literalPrefix(p string) string {
 	cut := len(p)
-	for _, mark := range []string{"${", "{{"} {
+	for _, mark := range []string{"${", "{{", "?"} {
 		if i := strings.Index(p, mark); i >= 0 && i < cut {
 			cut = i
 		}

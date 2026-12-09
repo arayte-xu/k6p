@@ -1671,7 +1671,7 @@ time="..." level=error msg="could not load JS test 'script.js': Line 41:38 Unexp
 如果按「能匹配就 +1」计数，两条都会显示「走到了」，而实际只走了其中一条——
 这种「看起来正常」的结果比报错更坏。
 
-所以取**最长字面前缀**，一个请求只记给一个步骤：
+所以取**最长字面前缀**（同前缀时再比方法），一个请求只记给一个步骤：
 
 ```go
 // /orders/${id} -> /orders/   （保留变量前的分隔斜杠）
@@ -1679,8 +1679,9 @@ time="..." level=error msg="could not load JS test 'script.js': Line 41:38 Unexp
 func literalPrefix(path string) string
 ```
 
-`match` 先按长度降序排候选，命中第一个即返回。分隔斜杠必须留着：`/orders` 去掉尾斜杠后
+`match` 逐条比较候选：方法相同优先，其次前缀更长。分隔斜杠必须留着：`/orders` 去掉尾斜杠后
 会把 `/orders/123` 也算命中，但也会把 `/orders-archive` 算命中——那是另一个接口。
+另外前缀要在 `?` 处截断，因为假目标记录的是 `URL.Path`，不含查询串（这一条是模板库跑出来的，见 28.5）。
 
 ### 27.5 未绑定变量只提示不判失败
 
@@ -1744,3 +1745,79 @@ k6p dryrun -f bad2-spec.json      # checks 里写 "r.status ==="
 42. **假目标返回的字段是一份契约。** 少给一个 `id`，所有带 `/${id}` 的场景都会在试跑里
     请求 `/orders/undefined`，然后「通过」——因为它确实请求成功了。假目标的字段要按
     「提取链最常取什么」来给，而不是按「返回 200 就行」来给。
+
+## 28. 场景模板库
+
+### 28.1 为什么要有模板
+
+冷启动写 TestSpec 的人，卡住的地方从来不是 JSON 语法，而是**判据**：
+
+- 只断言 `r.status === 200`，于是 500 也「通过」——这是压测假通过的头号原因；
+- 填了 `ramping-arrival-rate` 却没填 `preAllocatedVUs` / `maxVUs`，脚本跑起来 VU 打不满；
+- 写了带 token 的接口，却忘了前面登录要 `extract`，于是每个请求都带着 `Bearer undefined`；
+- 有 duration 没有 SLO，报告出来只能说「快」和「慢」，说不出「过没过」。
+
+这些错误都不会让编译失败。模板解决的就是这一段：把「这个形状的压测该怎么写」固定成文件，
+新人选一个、填个地址，起点就是对的。
+
+### 28.2 六个模板与它们的取舍
+
+| ID | 形状 | 抄的是哪一条经验 |
+| --- | --- | --- |
+| `login-order` | 链路：登录 → 列表 → 下单 | token 靠 `extract` 传递；额外断言「真的拿到了 token」 |
+| `rest-crud` | 写链路：POST → GET → PUT → DELETE | 自己创建的自己删掉，不把脏数据留在环境里 |
+| `ramp-find-knee` | `ramping-arrival-rate` 四级阶梯 | 每级停 2 分钟：曲线要先平稳，拐点才有意义 |
+| `soak-30m` | `constant-vus` 30 分钟 + 随机 think time | 长稳压的是泄漏，VU 数不是越大越好 |
+| `spike-flashsale` | `ramping-vus` 10 → 300 → 10 | 落回低负载后还有 1 分钟，看恢复而不是只看峰值 |
+| `static-web` | HTML + JS + CSS | 压 CDN / 网关时，瓶颈在连接与 TLS，不在业务 |
+
+### 28.3 模板必须自己被测
+
+「示例」和「能用的东西」之间的差别，就是有没有人跑过它。所以 `templates_test.go` 里三条测试
+是硬门槛：
+
+1. **`TestTemplatesAreValidAndCompile`**：每个模板过 `compiler.Validate` 与 `CompileSpec`，ID 唯一，
+   名字与摘要非空，`baseUrl` 非空；
+2. **`TestTemplatesCarryCriteria`**：每个模板要么有 SLO 要么有 thresholds，且**每个步骤都有 checks**
+   ——没有断言的压力测试只是在生成流量；
+3. **`TestTemplatesDryRun`**：逐个模板对着假目标真的空跑（第 27 章那套东西），要求 `ok` 且
+   **每个步骤都被请求到**。
+
+第三条是这套东西真正的价值。第 27 章的空跑本来是为了验用户脚本，结果第一次跑就抓出了自己的
+两个 bug（见 28.5），说明它验的是「脚本在真 k6 下能不能走通」，而不是「我以为能不能」。
+
+### 28.4 接口与落地方式
+
+模板是**编译进二进制**的（`go:embed builtin/*.json`），所以：
+
+- 不需要数据库、不需要初始化脚本，`k6p-server` 起来就有；
+- 接口只读：`GET /api/v1/templates` 返回列表（不含 spec，省得一次搬回六份场景），
+  `GET /api/v1/templates/{id}` 返回完整 spec；
+- 「用模板建场景」走的是已有的 `POST /api/v1/scenarios`，前端拿到 spec、改掉
+  `target.baseUrl` 和名字就提交。**没有新增写接口**——少一个写入口，就少一处要鉴权、要审计、
+  要防重放的地方。
+
+控制台的模板卡片直接取列表，点「用这个模板」才展开一个地址输入框。这个交互是刻意的：
+让用户看见模板的标签（`soak` / `长时` / `熔断`）和步数，比让人先读一段 JSON 更容易做选择。
+
+### 28.5 实测与踩坑
+
+模板第一次跑空跑，六个里四个「没通过」，全是空跑自己的匹配 bug：
+
+```
+试跑 REST 增删改查闭环 · 没通过（59ms，k6 退出码 0）
+  ok     create     /api/v1/items × 3
+  ok     read       /api/v1/items/${itemId} × 9     ← 三次迭代的 PUT/DELETE 都算到了这里
+  未走到    update     /api/v1/items/${itemId} × 0
+  未走到    delete     /api/v1/items/${itemId} × 0
+```
+
+43. **同前缀不同方法，只比前缀必然错。** `/items/${id}` 的 GET / PUT / DELETE 三个步骤字面前缀
+    完全相同，按「取最长前缀」只会有一个赢家，另外两个永远「没走到」。方法必须进入匹配：
+    先比方法，再比前缀长度。
+44. **查询串不属于路径前缀。** 步骤里写 `/orders?page=1&size=20` 是常态，但 `URL.Path` 不含
+    查询串，前缀连它一起比就永远匹配不上，表现成「这一步一次都没走到」——一个纯属虚构的失败。
+    `literalPrefix` 必须在 `?` 处截断。
+45. **模板是会被抄的代码，不是文档。** 模板里写 `Authorization: Bearer ${token}` 而漏掉
+    `extract`，抄的人也会漏；模板里只断言 200，抄的人就只断言 200。所以模板的验收标准要按
+    「能直接发起并得出可信结论」来定，而不是「看起来像那么回事」。

@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "name": "REST 增删改查闭环",
+  "description": "创建一个资源，再读它、改它、删它。写接口最容易暴露连接池与锁竞争，而且删掉之后残留数据不会堆在环境里。",
+  "mode": "load",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "constant-arrival-rate",
+    "rate": 20,
+    "timeUnit": "1s",
+    "duration": "3m",
+    "preAllocatedVUs": 10,
+    "maxVUs": 100
+  },
+  "flow": [
+    {
+      "id": "create",
+      "method": "POST",
+      "path": "/api/v1/items",
+      "headers": { "Content-Type": "application/json" },
+      "body": { "name": "perf-item", "qty": 1 },
+      "extract": [
+        { "var": "itemId", "from": "json", "expr": "$.id" }
+      ],
+      "checks": [
+        { "name": "创建返回 2xx", "expr": "r.status >= 200 && r.status < 300" },
+        { "name": "返回了 id", "expr": "r.json('id') !== undefined" }
+      ]
+    },
+    {
+      "id": "read",
+      "method": "GET",
+      "path": "/api/v1/items/${itemId}",
+      "checks": [
+        { "name": "详情返回 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "update",
+      "method": "PUT",
+      "path": "/api/v1/items/${itemId}",
+      "headers": { "Content-Type": "application/json" },
+      "body": { "name": "perf-item", "qty": 2 },
+      "checks": [
+        { "name": "更新返回 2xx", "expr": "r.status >= 200 && r.status < 300" }
+      ]
+    },
+    {
+      "id": "delete",
+      "method": "DELETE",
+      "path": "/api/v1/items/${itemId}",
+      "checks": [
+        { "name": "删除返回 2xx", "expr": "r.status >= 200 && r.status < 300" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 500,
+    "errorRate": 0.01
+  },
+  "abort": {
+    "errorRate": 0.3,
+    "p95": 2000,
+    "consecutive": 3
+  }
+}

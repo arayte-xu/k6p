@@ -336,6 +336,8 @@ async function renderScenarios() {
     app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
     return;
   }
+  let tpls = [];
+  try { tpls = await api('/api/v1/templates'); } catch (e) { tpls = []; }
 
   app.innerHTML = `
     <div class="card">
@@ -359,12 +361,78 @@ async function renderScenarios() {
         </tbody>
       </table>`}
     </div>
+    ${tpls.length === 0 ? '' : `
+    <div class="card">
+      <h3>从模板开始</h3>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">
+        模板不是空壳：每份都通过了结构校验、脚本编译和空跑，判据和断言都填好了。选一个，填上目标地址，就是可发起的场景。
+      </div>
+      ${tpls.map(t => `
+        <div class="tpl" data-id="${esc(t.id)}" style="border-top:1px solid #23272f;padding:10px 0">
+          <div class="row" style="justify-content:space-between">
+            <div>
+              <b>${esc(t.name)}</b>
+              <span class="muted mono" style="font-size:11px;margin-left:6px">${esc(t.id)}</span>
+            </div>
+            <button class="btn use-tpl" data-id="${esc(t.id)}">用这个模板</button>
+          </div>
+          <div class="muted" style="font-size:12px;margin-top:4px">${esc(t.summary || '')}</div>
+          <div style="margin-top:6px">
+            ${(t.tags || []).map(x => `<span class="tag" style="font-size:11px">${esc(x)}</span>`).join(' ')}
+            <span class="muted" style="font-size:11px">${t.steps} 步</span>
+          </div>
+          <div class="tpl-form" data-for="${esc(t.id)}" style="display:none;margin-top:8px">
+            <input class="tpl-url" data-id="${esc(t.id)}" placeholder="目标地址，例如 https://staging.example.com" style="min-width:360px">
+            <button class="btn primary tpl-ok" data-id="${esc(t.id)}" style="margin-left:6px">创建场景</button>
+          </div>
+        </div>`).join('')}
+    </div>`}
   `;
 
   document.getElementById('create').onclick = () => navigate('#/scenario/new');
   app.querySelectorAll('button.run').forEach(b => {
     b.onclick = () => startRunDialog(b.dataset.id);
   });
+  app.querySelectorAll('button.use-tpl').forEach(b => {
+    b.onclick = () => {
+      const form = app.querySelector(`.tpl-form[data-for="${b.dataset.id}"]`);
+      form.style.display = form.style.display === 'none' ? 'block' : 'none';
+      const input = form.querySelector('.tpl-url');
+      if (!input.value) input.value = 'https://staging.example.com';
+      input.focus();
+    };
+  });
+  app.querySelectorAll('button.tpl-ok').forEach(b => {
+    b.onclick = () => createFromTemplate(b.dataset.id, b);
+  });
+}
+
+// 模板落成场景：只改名字和目标地址，其余（负载、断言、判据）原样保留——
+// 模板里那些东西才是它的价值，让人从零改反而容易改错。
+async function createFromTemplate(id, btn) {
+  const form = app.querySelector(`.tpl-form[data-for="${id}"]`);
+  const baseUrl = form.querySelector('.tpl-url').value.trim();
+  if (!/^https?:\/\/.+/.test(baseUrl)) {
+    toast('目标地址要以 http:// 或 https:// 开头', true);
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '创建中…';
+  try {
+    const t = await api('/api/v1/templates/' + encodeURIComponent(id));
+    const spec = t.spec;
+    spec.target = Object.assign({}, spec.target, { baseUrl });
+    const created = await api('/api/v1/scenarios', {
+      method: 'POST',
+      body: JSON.stringify({ name: t.name + ' · 副本', spec }),
+    });
+    toast('已从模板创建');
+    navigate('#/scenario/' + created.ID);
+  } catch (e) {
+    toast(e.message, true);
+    btn.disabled = false;
+    btn.textContent = '创建场景';
+  }
 }
 
 const DEFAULT_SPEC = {

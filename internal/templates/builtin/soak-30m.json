@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "name": "长稳 30 分钟",
+  "description": "恒定 20 个 VU 跑半小时，看的是「越跑越慢」而不是「一开始多快」。报告会给 stable / degrading / noisy 三种判据。",
+  "mode": "soak",
+  "target": {
+    "baseUrl": "https://staging.example.com",
+    "env": "staging"
+  },
+  "load": {
+    "model": "constant-vus",
+    "vus": 20,
+    "duration": "30m",
+    "thinkTime": { "type": "random", "min": 0.5, "max": 2 }
+  },
+  "flow": [
+    {
+      "id": "health",
+      "method": "GET",
+      "path": "/api/v1/health",
+      "checks": [
+        { "name": "健康检查 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "list",
+      "method": "GET",
+      "path": "/api/v1/items?page=1&size=20",
+      "checks": [
+        { "name": "列表返回 200", "expr": "r.status === 200" }
+      ]
+    },
+    {
+      "id": "search",
+      "method": "GET",
+      "path": "/api/v1/search?q=phone&size=10",
+      "checks": [
+        { "name": "搜索返回 200", "expr": "r.status === 200" }
+      ]
+    }
+  ],
+  "slo": {
+    "p95": 400,
+    "errorRate": 0.005
+  },
+  "abort": {
+    "errorRate": 0.1,
+    "p95": 1500,
+    "consecutive": 5
+  }
+}

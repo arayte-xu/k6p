@@ -78,8 +78,10 @@ async function api(path, opts = {}) {
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = { raw: text }; }
   if (res.status === 401) {
     if (authInfo.enabled) {
+      // 没登录过就别吓人：「登录已失效」只对本来有令牌的人说。
+      const had = !!session();
       setSession('');
-      showLogin('登录已失效，请重新登录');
+      showLogin(had ? '登录已失效，请重新登录' : '');
       throw new Error('需要登录');
     }
     askToken();
@@ -2054,9 +2056,18 @@ function bindProject() {
   bindAuth();
   bindActor();
   bindProject();
-  if (pageParams.get('login')) showLogin('');
   await pollHealth();
   setInterval(pollHealth, 20000);
+  if (pageParams.get('login')) showLogin('');
+  // 开了账号体系又还没登录：先把登录框摆出来，别让首页先渲染一条「加载失败」。
+  if (authInfo.enabled && (authInfo.actor || 'anonymous') === 'anonymous') {
+    showLogin('');
+    app.innerHTML = `<div class="card">
+      <h3>需要登录</h3>
+      <div class="muted">这个部署开了账号体系：项目、曲线、执行记录都按身份可见。登录之后就能看到自己的东西。</div>
+    </div>`;
+    return;
+  }
   const { view, id } = parseHash();
   state.view = view;
   [...nav.children].forEach(b => b.classList.toggle('active', b.dataset.view === view));

@@ -68,6 +68,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 按项目配额 | ✅ | 一套环境同时只压一个执行；项目从场景继承，请求头改不了账 |
 | 项目目录 | ✅ | 项目能列出、能改名、能看用量（场景数/执行数/今天/进行中），只删空项目 |
 | 可见性隔离 | ✅ | `K6P_TENANT_STRICT=1` 打开：项目分 owner/editor/viewer，列表按可见性筛，越权 403 并说明原因 |
+| 账号与登录 | ✅ | `K6P_AUTH=1` 打开：密码换会话令牌（PBKDF2 / 只存散列），身份由令牌决定，越权失败即时失效 |
 | 采样不丢 | ✅ | 客户端采样先追加写 `work/<run>/samples.wal`，5 秒批量落库，硬杀后重启重放 |
 | 场景修订 | ✅ | 每次保存留完整快照，能看谁在什么时候把脚本改成了什么样，两版之间是结构化 diff |
 | 满了能排队 | ✅ | 配额满时可选进队（`queue:true`）：位置可查、可退出、槽位一空自动接上，超时自动放弃 |
@@ -172,7 +173,10 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_MAX_DAILY_RUNS_PER_USER` | **同一个人**当天发起的执行数上限，默认 0（不限） |
 | `K6P_ACTOR` | CLI 的默认发起人（没传 `-requester` 时用它），也是执行归属人 |
 | `K6P_TENANT_STRICT` | 置 `1` 打开项目可见性隔离（成员 / 可见性 / 角色判定）；默认为关，行为与以前一致 |
-| `K6P_TENANT_ADMINS` | 管理员名单（逗号分隔）：全可见、能管任何项目的成员。严格模式下为空会自动退回宽松 |
+| `K6P_TENANT_ADMINS` | 管理员名单（逗号分隔）：全可见、能管任何项目的成员。严格模式下为空会自动退回宽松（开了账号体系则不退，第一个账号就是管理员） |
+| `K6P_AUTH` | 置 `1` 打开账号体系：密码换会话令牌，`X-K6P-Actor` 默认不再算数 |
+| `K6P_AUTH_TTL` | 会话时长，默认 `168h`（7 天）；退出、改密码、删账号会立刻作废令牌 |
+| `K6P_TRUST_HEADER` | 开了账号体系后想继续认 `X-K6P-Actor` 时置 `1`（迁移期开关，不是常态） |
 | `K6P_RETAIN_RUN_DAYS` | 终态执行（含分片 / 洞察 / 时间线）保留天数，默认 0（永久） |
 | `K6P_RETAIN_SAMPLE_DAYS` | 只保留这么久的采样时间线，默认 0（永久） |
 | `K6P_RETAIN_AUDIT_DAYS` | 审计日志保留天数，默认 0（永久） |
@@ -1021,6 +1025,55 @@ cron 到点时用**规则的创建者**判权、用 `schedule:<id>` 记配额—
 `localStorage`，`?members=checkout` 直接展开成员面板。正式部署应该在反向代理上注入
 `X-K6P-Actor`——它是**信任头，不是登录**，挡得住手滑，挡不住故意冒充。
 
+## 登录之后，名字不再由自己说
+
+上一节的边界有个明确的短板：`X-K6P-Actor` 是一个**谁都能写的头**。填别人的名字，
+执行就记在别人头上、按人配额也算给别人；打开严格模式，还能直接看别人的项目。
+它挡得住手滑，挡不住故意。
+
+现在可以真的登录（默认关着，`K6P_AUTH=1` 打开）：
+
+```bash
+K6P_AUTH=1 K6P_TENANT_STRICT=1 ./bin/k6p-server ...
+# 空库第一次：建第一个账号，它就是管理员
+curl -X POST localhost:8080/api/v1/auth/setup \
+  -d '{"actor":"alice","password":"alice-pass-1"}'
+# 之后所有人：密码换令牌
+TOKEN=$(curl -s -X POST localhost:8080/api/v1/auth/login \
+  -d '{"actor":"alice","password":"alice-pass-1"}' | jq -r .token)
+curl -H "Authorization: Bearer $TOKEN" localhost:8080/api/v1/scenarios
+```
+
+打开之后有三件事变了：
+
+- **身份只认令牌。** 令牌每次请求回库校验，退出登录、改密码、删账号都立刻失效。
+  `X-K6P-Actor` 默认不再算数——门装了锁还一直开着，等于没装。过渡期可以
+  `K6P_TRUST_HEADER=1` 把它放回来。
+- **执行归属不能自报。** 登录之后 `actor` 由令牌决定，body 里写别人的名字直接 `403`：
+  「actor 只能是当前登录的 bob」。
+- **账号的 admin 与 `K6P_TENANT_ADMINS` 名单合并。** 谁能看全部项目、谁能管人，
+  两条路给出同一个答案；也因此严格模式在开了账号体系时不再回退宽松——
+  第一个账号就是管理员，死锁不存在。
+
+密码与令牌的处理：
+
+| 项 | 做法 | 为什么 |
+| --- | --- | --- |
+| 密码存储 | `pbkdf2$120000$<salt>$<hash>`，PBKDF2-HMAC-SHA256 | 迭代数与盐写在值里，以后调参数老密码照样能验 |
+| 会话存储 | 只存令牌的 SHA-256 | 库被拖走，里面的字符串也不能直接拿去登录 |
+| 会话时长 | 默认 7 天（`K6P_AUTH_TTL=12h`） | 压测平台不是银行，天天重登只会让人把密码写在便签上 |
+| 登录失败 | 同一账号连错 5 次锁 60 秒 | 顺带把「每秒 500 次 PBKDF2」这种打法变成一次 429 |
+
+控制台顶部的「未署名」在开了账号体系后会换成「登录」；登录之后显示是谁（管理员带标记），
+点一下退出。浏览器没法点按钮的场合（截图、排障）可以用 `?login=1` 直接打开登录框。
+
+![登录](docs/assets/ui-login.png)
+
+没登录时不会先撞一堆 401：控制台启动先问 `/api/v1/auth/status`，开了账号体系就把
+登录框摆出来。这个接口本身是公开的——它要回答的正是「你要不要登录」。
+
+## 曲线上的洞，是采样写丢的
+
 ## 曲线上的洞，是采样写丢的
 
 采样是常开的：每 2 秒一跳，一跳 4 条序列。这些点一开始是直接写 SQLite 的。
@@ -1097,6 +1150,14 @@ DELETE /api/v1/projects/{id}        只删空项目（有引用 409，default �
 GET    /api/v1/projects/{id}/members            成员列表（owner 在前）
 POST   /api/v1/projects/{id}/members            加人 / 改角色（role 缺省 viewer）
 DELETE /api/v1/projects/{id}/members/{actor}    移出（不能删自己、不能删最后一个 owner）
+GET    /api/v1/auth/status          开没开账号体系 / 这次是谁（公开）
+POST   /api/v1/auth/setup           空库建第一个账号（有账号后 409）
+POST   /api/v1/auth/login           密码换令牌
+POST   /api/v1/auth/logout          退出（令牌立刻作废）
+POST   /api/v1/auth/password        改密码（旧令牌全部作废）
+GET    /api/v1/users                账号列表（管理员）
+POST   /api/v1/users                加账号（管理员）
+DELETE /api/v1/users/{actor}        删账号（管理员；不能删自己、不能删最后一个管理员）
 GET    /api/v1/agents               压测机列表
 POST   /api/v1/estimate             容量反算
 GET    /api/v1/policy               当前准入策略（生产清单、鉴权开关）
@@ -1114,13 +1175,14 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，44 章）](docs/k6-platform-design.md)
+- [设计方案（完整，45 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、真身份（现在的 `X-K6P-Actor` 是信任头，不是登录；成员与可见性已有）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定，需要 root）
+- ~~**P1** 真身份~~ 已完成：账号 + 会话令牌（见上文「登录之后，名字不再由自己说」）；成员与可见性见「别人的项目，我看不见也跑不了」
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

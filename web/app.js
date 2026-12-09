@@ -22,6 +22,7 @@ const state = {
   series: [],         // 实时曲线数据点
   changePoint: null,  // p95 时间线上的拐点（报告给出后标到曲线上）
   es: null,           // EventSource
+  streamRun: '',      // 当前流绑定的执行 ID：断线重连时用它判断「还在这条上」
 };
 
 /* ------------------------------------------------------------------ 基础 */
@@ -1148,12 +1149,23 @@ function renderEvents(insights) {
     ${esc(i.Title)}<div class="muted">${esc(i.Detail)}</div></div>`).join('');
 }
 
-function connectStream(runId) {
+async function connectStream(runId) {
   closeStream();
-  // EventSource 不能自定义 header，令牌走 query 参数。
-  const t = token();
-  const url = '/api/v1/runs/' + encodeURIComponent(runId) + '/stream' + (t ? '?token=' + encodeURIComponent(t) : '');
-  const es = new EventSource(url);
+  // EventSource 不能自定义 header，长期令牌不能塞进 URL（会进访问日志和 Referer）：
+  // 先用正常身份换一张 60 秒、只对这条执行有效的票，再把票放进 query。
+  state.streamRun = runId;
+  let q = '';
+  try {
+    const d = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/stream-ticket', { method: 'POST' });
+    q = '?ticket=' + encodeURIComponent(d.ticket);
+  } catch (e) {
+    // 没开账号体系、又没配 API 令牌时服务端不设防；换不到票就直接连，
+    // 别因为一个可选步骤把「看得到执行详情」也弄丢。
+    const t = token();
+    if (t) q = '?token=' + encodeURIComponent(t);
+  }
+  if (state.streamRun !== runId) return;   // 等票期间已经切走了
+  const es = new EventSource('/api/v1/runs/' + encodeURIComponent(runId) + '/stream' + q);
   state.es = es;
 
   es.addEventListener('status', ev => {
@@ -1192,10 +1204,18 @@ function connectStream(runId) {
     loadReport(runId);
   });
 
-  es.onerror = () => { /* 断线时浏览器自动重连 */ };
+  es.onerror = () => {
+    // 票据 60 秒就过期，浏览器的自动重连会一直撞 401：关掉它，用新票重连。
+    if (state.es !== es) return;               // 已经切走或主动关了
+    closeStream();
+    setTimeout(() => {
+      if (state.streamRun === runId) connectStream(runId);
+    }, 2000);
+  };
 }
 
 function closeStream() {
+  state.streamRun = '';
   if (state.es) {
     state.es.close();
     state.es = null;

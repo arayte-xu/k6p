@@ -628,6 +628,11 @@ func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []Shar
 	for {
 		select {
 		case <-allDone:
+			// 收尾补一个点：短于一个节拍（2s）的执行，ticker 一次都没跳，
+			// 报告里有数字、回放却是空曲线。补最后这一帧，至少留下终点。
+			if snap := o.snapshotAll(ctx, handles); snap != nil {
+				o.recordClientSample(ctx, run.ID, snap)
+			}
 			return results, abortReason
 
 		case <-ctx.Done():

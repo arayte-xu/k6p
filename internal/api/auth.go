@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -107,6 +108,9 @@ func (s *Server) identify(r *http.Request) identity {
 	return identity{}
 }
 
+// seenMaxKeys 是 seenAt 的兜底上限：正常量级是「活跃会话数」，不会到这里。
+const seenMaxKeys = 4096
+
 // touchSession 给 last_seen_at 限流：每个请求都写一次会把 SQLite 的唯一连接占满。
 func (s *Server) touchSession(ctx context.Context, hash string) {
 	s.seenMu.Lock()
@@ -117,6 +121,15 @@ func (s *Server) touchSession(ctx context.Context, hash string) {
 		return
 	}
 	s.seenAt[hash] = now
+	if len(s.seenAt) > seenMaxKeys {
+		// 键是真令牌的哈希，量级本来就跟着会话数走；这条只是兜底，
+		// 免得「过期会话没人清」时这张表也跟着一起长。
+		for k, t := range s.seenAt {
+			if now.Sub(t) > 10*time.Minute {
+				delete(s.seenAt, k)
+			}
+		}
+	}
 	s.seenMu.Unlock()
 	_ = s.store.TouchSession(ctx, hash, now)
 }
@@ -207,11 +220,18 @@ func newSessionToken() (string, error) {
 const (
 	loginMaxFail = 5
 	loginLockFor = 60 * time.Second
+	// 下面三个是给「随机账号名」准备的闸门：键来自请求体，谁都能一直换名字，
+	// 不设上限就是一张可以被匿名者写满的内存表。
+	failEntryTTL   = 10 * time.Minute
+	failMaxKeys    = 4096
+	failAuditEvery = time.Minute
 )
 
 type loginFail struct {
 	n     int
 	until time.Time
+	seen  time.Time // 最近一次失败尝试：用来判断这条还有没有留着的价值
+	audit time.Time // 最近一次为这个账号写过失败审计：审计按账号节流
 }
 
 // checkLock 返回还要等多久；0 表示可以试。
@@ -229,20 +249,54 @@ func (s *Server) checkLock(actor string) time.Duration {
 	return 0
 }
 
-func (s *Server) noteFail(actor string) int {
+// noteFail 记一次失败，返回「还要错几次锁定」和「这次要不要写审计」。
+//
+// 审计按账号每分钟一条：每错一次写一行，等于让匿名者拿登录接口当写库入口——
+// 既撑大审计表，又去抢 SQLite 那唯一的写连接。
+func (s *Server) noteFail(actor string) (left int, audit bool) {
 	s.failMu.Lock()
 	defer s.failMu.Unlock()
+	now := time.Now()
 	f := s.fails[actor]
 	if f == nil {
 		f = &loginFail{}
 		s.fails[actor] = f
 	}
 	f.n++
+	f.seen = now
+	if now.Sub(f.audit) >= failAuditEvery {
+		f.audit = now
+		audit = true
+	}
 	if f.n >= loginMaxFail {
-		f.until = time.Now().Add(loginLockFor)
+		f.until = now.Add(loginLockFor)
 		f.n = 0
 	}
-	return f.n
+	s.sweepFailsLocked(now)
+	return f.n, audit
+}
+
+// sweepFailsLocked 在表超限时瘦身。只在超限时扫，不为每次失败付一遍全表的代价。
+//
+// 清的顺序是「过期且没锁」→「没锁的」，锁着的名额永远留着：否则攻击者换 4096 个
+// 假名字就能把受害者的锁定挤掉，再回头慢慢猜。
+func (s *Server) sweepFailsLocked(now time.Time) {
+	if len(s.fails) <= failMaxKeys {
+		return
+	}
+	for k, f := range s.fails {
+		if now.Sub(f.seen) > failEntryTTL && !now.Before(f.until) {
+			delete(s.fails, k)
+		}
+	}
+	for k, f := range s.fails {
+		if len(s.fails) <= failMaxKeys {
+			break
+		}
+		if !now.Before(f.until) {
+			delete(s.fails, k)
+		}
+	}
 }
 
 func (s *Server) clearFail(actor string) {
@@ -320,23 +374,32 @@ func (s *Server) authSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "密码至少 8 位")
 		return
 	}
-	n, err := s.store.CountUsers(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if n > 0 {
-		writeErr(w, http.StatusConflict, "已经有账号了：初始化只能做一次，请直接登录或用管理员加人")
-		return
-	}
+	// 先算密码哈希（120k 次迭代，慢），再进锁做「查空 + 建号」这两步，
+	// 别让一把锁罩着 CPU 密集的活。
 	pass, err := hashPassword(req.Password)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// 「空库才能初始化」是查-再-写，两个并发 setup 会各建一个管理员。
+	// 锁只在这个进程里有效，而 k6p-server 本来就是单实例进程，够了。
+	s.setupMu.Lock()
+	n, err := s.store.CountUsers(r.Context())
+	if err != nil {
+		s.setupMu.Unlock()
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if n > 0 {
+		s.setupMu.Unlock()
+		writeErr(w, http.StatusConflict, "已经有账号了：初始化只能做一次，请直接登录或用管理员加人")
+		return
+	}
 	u := &store.User{Actor: req.Actor, Pass: pass, Admin: true}
-	if err := s.store.CreateUser(r.Context(), u); err != nil {
-		if err == store.ErrExists {
+	err = s.store.CreateUser(r.Context(), u)
+	s.setupMu.Unlock()
+	if err != nil {
+		if errors.Is(err, store.ErrExists) {
 			writeErr(w, http.StatusConflict, "已经有账号了")
 			return
 		}
@@ -364,11 +427,16 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("密码错了太多次：再等 %d 秒", int(left.Seconds())+1))
 		return
 	}
-	u, err := s.store.GetUser(r.Context(), req.Actor)
-	if err != nil || !verifyPassword(u.Pass, req.Password) {
+	u, gerr := s.store.GetUser(r.Context(), req.Actor)
+	if gerr != nil || !verifyPassword(u.Pass, req.Password) {
 		// 账号不存在与密码不对给同一句话：不然这个接口就成了账号枚举器。
-		s.noteFail(req.Actor)
-		s.auditAs(r.Context(), defaultStr(req.Actor, "anonymous"), clientIP(r), "auth.login_fail", req.Actor, "")
+		_, audit := s.noteFail(req.Actor)
+		// 只给「真实存在的账号」写审计，且每个账号一分钟最多一条。
+		// 否则随机名字就是一个匿名的写库入口：每打一次多一行，SQLite 只有一个
+		// 写连接，撑大表的同时还在跟心跳、状态更新抢锁。
+		if audit && gerr == nil {
+			s.auditAs(r.Context(), defaultStr(req.Actor, "anonymous"), clientIP(r), "auth.login_fail", req.Actor, "")
+		}
 		writeErr(w, http.StatusUnauthorized, "账号或密码不对")
 		return
 	}
@@ -508,7 +576,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	}
 	u := &store.User{Actor: req.Actor, Pass: pass, Admin: req.Admin}
 	if err := s.store.CreateUser(r.Context(), u); err != nil {
-		if err == store.ErrExists {
+		if errors.Is(err, store.ErrExists) {
 			writeErr(w, http.StatusConflict, "账号 "+req.Actor+" 已经有了")
 			return
 		}
@@ -577,6 +645,83 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	}
 	writeErr(w, http.StatusForbidden, "只有管理员能管账号")
 	return false
+}
+
+// ---------------------------------------------------------------- SSE 票据
+
+// streamTicket 是「看某条执行的事件流」的短期通行证。
+//
+// EventSource 不能自定义请求头，长期令牌只能塞进 query——那会落进访问日志、
+// 浏览器历史和 Referer。票据把这件事拆成两步：先带正常身份换一张 60 秒、
+// 只对一条执行有效的票，再把票写进 URL。泄露一张票最多让人看一分钟事件流。
+type streamTicket struct {
+	RunID string
+	Actor string
+	Until time.Time
+}
+
+// streamTicketTTL 够 EventSource 建连（含一次重试），又不至于被人拿去转发。
+const streamTicketTTL = 60 * time.Second
+
+func (s *Server) issueStreamTicket(runID, actor string) (string, time.Duration, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", 0, err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(b)
+	now := time.Now()
+	s.streamMu.Lock()
+	// 出票时顺手清过期票：票据只在内存里，没人清就会跟着执行数一起长。
+	for k, t := range s.tickets {
+		if now.After(t.Until) {
+			delete(s.tickets, k)
+		}
+	}
+	s.tickets[tok] = streamTicket{RunID: runID, Actor: actor, Until: now.Add(streamTicketTTL)}
+	s.streamMu.Unlock()
+	return tok, streamTicketTTL, nil
+}
+
+// redeemStreamTicket 验票，返回它绑定的执行 ID。
+func (s *Server) redeemStreamTicket(tok string) (string, bool) {
+	if tok == "" {
+		return "", false
+	}
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	t, ok := s.tickets[tok]
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(t.Until) {
+		delete(s.tickets, tok)
+		return "", false
+	}
+	return t.RunID, true
+}
+
+func (s *Server) hasStreamTicket(tok string) bool {
+	_, ok := s.redeemStreamTicket(tok)
+	return ok
+}
+
+// streamTicketHandler 发一张票。先过 guard：看不了这条执行的人拿不到票。
+func (s *Server) streamTicketHandler(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	run, err := s.store.GetRun(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+		return
+	}
+	tok, ttl, err := s.issueStreamTicket(run.ID, actorOf(r))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": tok, "expiresIn": int(ttl.Seconds())})
 }
 
 func validActor(a string) bool {

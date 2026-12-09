@@ -335,3 +335,65 @@ func TestQueueRejectsNonTransientLimit(t *testing.T) {
 		t.Fatalf("拒绝原因应提到 VU：%s", rec.Body.String())
 	}
 }
+
+// 真编排器的 Start 是异步的：它先返回，状态由 goroutine 稍后写库。
+// 之前的单测替身同步写状态，正好把这个窗口盖住了——配额 1 也能一轮起 3 条。
+func TestQueueRespectsQuotaWhenStartIsAsync(t *testing.T) {
+	s, st, started := queueServer(t, quota.Limits{MaxActive: 1})
+	s.launch = func(run *store.Run, shards int) error {
+		*started = append(*started, run.ID)
+		return nil // 不写库：与真 orch.Start 一致
+	}
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		r := &store.Run{
+			ScenarioID: "scn_q", ScenarioName: "排队", Spec: localSpec("10s"),
+			Status: store.RunQueued, Mode: "load", Env: "local",
+			PlannedVUs: 2, ProjectID: "default", Actor: "alice", Shards: 1,
+		}
+		if err := st.CreateRun(ctx, r); err != nil {
+			t.Fatalf("create queued: %v", err)
+		}
+	}
+
+	if n, _ := s.dispatchQueue(ctx); n != 1 {
+		t.Fatalf("配额 MaxActive=1，一轮却放行了 %d 条", n)
+	}
+	// 再扫一遍也不该再起：占住的那条现在算「进行中」。
+	if n, _ := s.dispatchQueue(ctx); n != 0 {
+		t.Fatalf("第二轮又放行了 %d 条", n)
+	}
+	if len(*started) != 1 {
+		t.Fatalf("总共起了 %d 条，应当 1 条", len(*started))
+	}
+}
+
+// 占位是原子的：同一条被处理两次时，第二次必须拿不到。
+func TestReserveQueuedRunIsExclusive(t *testing.T) {
+	_, st, _ := queueServer(t, quota.Limits{})
+	ctx := context.Background()
+	r := &store.Run{
+		ScenarioID: "scn_q", ScenarioName: "排队", Spec: localSpec("10s"),
+		Status: store.RunQueued, Mode: "load", Env: "local",
+		PlannedVUs: 1, ProjectID: "default", Actor: "alice", Shards: 1,
+		Error: "排队中：槽位满了",
+	}
+	if err := st.CreateRun(ctx, r); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	ok, err := st.ReserveQueuedRun(ctx, r.ID)
+	if err != nil || !ok {
+		t.Fatalf("第一次占位: ok=%v err=%v", ok, err)
+	}
+	if ok, _ := st.ReserveQueuedRun(ctx, r.ID); ok {
+		t.Fatal("同一条被占了两次")
+	}
+	got, err := st.GetRun(ctx, r.ID)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got.Status != store.RunProvisioning || got.Error != "" {
+		t.Fatalf("占位后应翻到 provisioning 且清掉排队原因，得到 %s / %q", got.Status, got.Error)
+	}
+}

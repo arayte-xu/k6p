@@ -100,28 +100,49 @@ func (s *Server) dispatchQueue(ctx context.Context) (started, aborted int) {
 			continue
 		}
 
-		if err := s.checkQuota(ctx, run.Actor, run.ProjectID, run.PlannedVUs); err != nil {
+		// 配额检查与占位在同一把锁里：这一条此刻还是 queued（按设计不占「进行中」），
+		// 检查完若不先把它翻成 provisioning 就松手，同一轮的下一条会再看到「有空位」，
+		// 于是一次扫队把整条队一起放行。占位成功（reserved）才算真正轮到它。
+		s.quotaGate.Lock()
+		qerr := s.checkQuota(ctx, run.Actor, run.ProjectID, run.PlannedVUs)
+		reserved := false
+		if qerr == nil {
+			var rerr error
+			reserved, rerr = s.store.ReserveQueuedRun(ctx, run.ID)
+			if rerr != nil {
+				s.log.Warn("queue: reserve", "run", run.ID, "err", rerr)
+				qerr = rerr
+			}
+		}
+		s.quotaGate.Unlock()
+
+		if qerr != nil {
 			var ex *quota.Exceeded
-			if errors.As(err, &ex) && queueableKind(ex.Kind) {
+			if !errors.As(qerr, &ex) {
+				// 不是配额判定，是库/网络出了问题：这一条既没轮到也没被拒，
+				// 留在队里等下一跳，别拿一句「配额变严了」把原因说错。
+				s.log.Warn("queue: check quota", "run", run.ID, "err", qerr)
+				continue
+			}
+			if queueableKind(ex.Kind) {
 				// 槽位还没空出来。不看这一条之后的队尾也一样挡着——
 				// 但别的项目可能空着，所以继续看下一条，而不是 break。
 				continue
 			}
 			// daily / vus 这类「排队也不会变好」的限制在半路出现了（有人调小了上限，
 			// 或者今天次数用光了）：说清楚原因结束，别让它一直躺在队里。
-			msg := "排队期间配额规则变得更严，已经不可能轮到：" + err.Error()
+			msg := "排队期间配额规则变得更严，已经不可能轮到：" + qerr.Error()
 			_ = s.store.SetRunStatus(ctx, run.ID, store.RunAborted, msg)
 			s.auditAs(ctx, run.Actor, "queue", "run.queue_timeout", run.ID, msg)
 			aborted++
 			continue
 		}
-
-		// 先把「排队中」那句原因清掉，再交给编排：状态从 queued 直接翻到 provisioning，
-		// 中间不该留一段「已开始但还写着排队」的记录。
-		if err := s.store.SetRunStatus(ctx, run.ID, store.RunQueued, ""); err != nil {
-			s.log.Warn("queue: clear reason", "run", run.ID, "err", err)
+		if !reserved {
+			// 这条已经不是 queued 了（被别处处理/取消）：不重复起，也不当异常。
 			continue
 		}
+
+		// 状态在占位时已经从 queued 翻到 provisioning，直接交给编排。
 		if err := s.start(run, run.Shards); err != nil {
 			_ = s.store.SetRunStatus(ctx, run.ID, store.RunFailed, "排队轮到但起不来："+err.Error())
 			s.auditAs(ctx, run.Actor, "queue", "run.queue_failed", run.ID, err.Error())

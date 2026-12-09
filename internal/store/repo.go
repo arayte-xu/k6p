@@ -274,6 +274,29 @@ func (s *Store) ListQueuedRuns(ctx context.Context, limit int) ([]Run, error) {
 	return out, rows.Err()
 }
 
+// ReserveQueuedRun 把一条还在排队的执行原子地占下来。
+//
+// 为什么要这一步：排队中的执行按设计不占「进行中」额度，而配额检查读的就是库里的
+// 状态。检查完到真正开跑之间，如果库里还写着 queued，下一轮（甚至同一轮的下一条）
+// 会再看到「空位」——一次扫队就能把 N 条一起放行。
+//
+// 占位是把状态从 queued 直接翻到 provisioning：谁翻成功谁负责起它，翻不到
+// （false）说明这条已经被别处处理过（同轮重复、被取消），调用方跳过即可。
+// 顺带把「排队中：…」那句原因清掉，状态不该停在「已开始但还写着排队」。
+func (s *Store) ReserveQueuedRun(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE test_run SET status = ?, error = '' WHERE id = ? AND status = ?`,
+		string(RunProvisioning), id, string(RunQueued))
+	if err != nil {
+		return false, fmt.Errorf("store: reserve queued run: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: reserve queued run: %w", err)
+	}
+	return n == 1, nil
+}
+
 // CountQueuedAhead 返回某条排队中的执行前面还有多少个在排队。
 //
 // 只数队列本身，不数正在跑的执行：正在跑的要等多久是估算，排队位置是可数的。

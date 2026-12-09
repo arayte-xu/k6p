@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -405,4 +406,144 @@ func hexStr(b []byte) string {
 		out = append(out, hexdigits[c>>4], hexdigits[c&0x0f])
 	}
 	return string(out)
+}
+
+// ---------------------------------------------------------------- 审查修缺
+
+// 登录失败只给「真实账号」写审计，且按账号节流。
+//
+// 这条规则的敌人是随机账号名：每错一次写一行，等于把登录接口变成匿名的写库入口。
+func TestLoginFailAuditOnlyForRealAccounts(t *testing.T) {
+	s, st := authServer(t)
+	setupAdmin(t, s, "alice", "Passw0rd!123")
+	count := func() int {
+		list, err := st.ListAudit(context.Background(), 200)
+		if err != nil {
+			t.Fatalf("list audit: %v", err)
+		}
+		n := 0
+		for _, a := range list {
+			if a.Action == "auth.login_fail" {
+				n++
+			}
+		}
+		return n
+	}
+
+	for i := 0; i < 10; i++ {
+		rec, _ := doTok(t, s, "", "", "POST", "/api/v1/auth/login",
+			authRequest{Actor: fmt.Sprintf("ghost%d", i), Password: "nope"})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("不存在的账号应 401，得到 %d", rec.Code)
+		}
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("不存在的账号不该留下审计行，得到 %d 条", n)
+	}
+
+	// 真账号输错：第一条写审计，后面几条被节流掉。
+	for i := 0; i < 3; i++ {
+		doTok(t, s, "", "", "POST", "/api/v1/auth/login",
+			authRequest{Actor: "alice", Password: "wrong"})
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("同一账号一分钟内应只写 1 行失败审计，得到 %d 条", n)
+	}
+}
+
+// 失败节流表按账号名建键，名字由客户端控制：必须有上限。
+func TestFailTableStaysBounded(t *testing.T) {
+	s, _ := authServer(t)
+	for i := 0; i < failMaxKeys+1500; i++ {
+		s.noteFail(fmt.Sprintf("ghost-%d", i))
+	}
+	if n := len(s.fails); n > failMaxKeys {
+		t.Fatalf("失败表涨到 %d 条，上限是 %d", n, failMaxKeys)
+	}
+}
+
+// SSE 票据只对签发时那条执行有效，且会过期。
+func TestStreamTicketBoundToRunAndExpires(t *testing.T) {
+	s, _ := authServer(t)
+	tok, ttl, err := s.issueStreamTicket("run_a", "alice")
+	if err != nil || tok == "" || ttl <= 0 {
+		t.Fatalf("issue: tok=%q ttl=%v err=%v", tok, ttl, err)
+	}
+	if rid, ok := s.redeemStreamTicket(tok); !ok || rid != "run_a" {
+		t.Fatalf("票据换回来的是 %q, ok=%v", rid, ok)
+	}
+	if _, ok := s.redeemStreamTicket("not-a-ticket"); ok {
+		t.Fatal("随便一个字串也验过了")
+	}
+
+	s.streamMu.Lock()
+	s.tickets[tok] = streamTicket{RunID: "run_a", Until: time.Now().Add(-time.Second)}
+	s.streamMu.Unlock()
+	if _, ok := s.redeemStreamTicket(tok); ok {
+		t.Fatal("过期票还能用")
+	}
+}
+
+// 带票的流不该被令牌中间件挡在门外：票就是这次请求的凭据。
+func TestAuthorizedAcceptsStreamTicket(t *testing.T) {
+	s, _ := authServer(t)
+	s.apiToken = "machine-token"
+	tok, _, err := s.issueStreamTicket("run_a", "alice")
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/run_a/stream?ticket="+tok, nil)
+	if !s.authorized(req) {
+		t.Fatal("带票的流被挡在中间件外面")
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs/run_a/stream", nil)
+	if s.authorized(req) {
+		t.Fatal("没票也没令牌，不该放行")
+	}
+}
+
+// 开了隔离之后，审计只给管理员：里面有所有人的动作和来源 IP。
+func TestAuditRequiresAdminUnderIsolation(t *testing.T) {
+	s, _ := authServer(t)
+	s.auth.TrustHeader = true // 这条验的是「看得见什么」，不走会话
+	s.tenant = TenantOptions{Strict: true, Admins: map[string]bool{"root": true}}
+
+	rec, _ := doTok(t, s, "", "bob", http.MethodGet, "/api/v1/audit", nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("普通成员读审计 = %d，应当 403", rec.Code)
+	}
+	rec, _ = doTok(t, s, "", "root", http.MethodGet, "/api/v1/audit", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("管理员读审计 = %d，应当 200", rec.Code)
+	}
+}
+
+// 定时执行的配额要算在创建者头上，不然一个人建 N 条规则就有 N 份人均额度。
+func TestTickSchedulesAttributesRunToCreator(t *testing.T) {
+	srv, h := newScheduleServer(t)
+	sc := createScenario(t, h, "定时归属")
+
+	rec := do(t, h, http.MethodPost, "/api/v1/schedules", map[string]any{
+		"scenarioId": sc.ID, "cron": "*/5 * * * *", "triggeredBy": "alice",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create schedule = %d: %s", rec.Code, rec.Body.String())
+	}
+	var sch store.Schedule
+	_ = json.Unmarshal(rec.Body.Bytes(), &sch)
+
+	past := time.Now().Add(-time.Minute)
+	if err := srv.store.MarkScheduleRan(context.Background(), sch.ID, past, past); err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	if started, _ := srv.tickSchedules(context.Background(), time.Now()); started != 1 {
+		t.Fatalf("应当触发 1 次，得到 %d", started)
+	}
+	runs, err := srv.store.ListRuns(context.Background(), sc.ID, 10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("应当留下 1 条执行: %v (%v)", runs, err)
+	}
+	if runs[0].Actor != "alice" {
+		t.Fatalf("配额归属应是创建者 alice，得到 %q", runs[0].Actor)
+	}
 }

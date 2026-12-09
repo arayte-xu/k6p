@@ -167,11 +167,14 @@ func main() {
 
 	// 数据保留：默认三条都不开（永久保留），开了就按各自的天数定期清理。
 	// 第一时间先跑一次，让「保留期改小了」这件事在启动日志里立刻可见，而不是等 6 小时。
-	if pol := retention.FromEnv(); pol.Active() {
+	pol := retention.FromEnv()
+	if pol.Active() {
 		log.Info("retention enabled",
 			"runs", durDays(pol.Runs), "samples", durDays(pol.Samples), "audit", durDays(pol.Audit))
-		go janitor(ctx, st, pol, *maintain, log)
 	}
+	// janitor 常开：除了数据保留，它还要清过期会话。会话过期这件事跟
+	// K6P_RETAIN_* 配没配无关——不配也得清，否则过期行只会在「被再次使用」时消失。
+	go janitor(ctx, st, pol, *maintain, log)
 
 	srv := api.New(st, orch, version, k6Version, log)
 	// 定时执行：按 tick 看有没有到点的规则。没有规则时这一跳只花一次空查询。
@@ -236,6 +239,13 @@ func janitor(ctx context.Context, st *store.Store, pol retention.Policy, interva
 			log.Debug("retention: nothing to clean")
 		default:
 			log.Info("retention: cleaned", "runs", res.Runs, "samples", res.Samples, "audit", res.Audit)
+		}
+		// 过期会话顺手清掉：它不在 retention 的范围内（那是数据保留策略），
+		// 但没有清理的话，session 表只会越积越多，而每一行都是一份密码学随机值。
+		if n, err := st.PruneSessions(ctx, time.Now()); err != nil {
+			log.Warn("session prune failed", "err", err)
+		} else if n > 0 {
+			log.Info("sessions pruned", "n", n)
 		}
 		select {
 		case <-ctx.Done():

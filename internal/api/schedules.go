@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/cron"
@@ -193,14 +194,20 @@ func (s *Server) tickSchedules(ctx context.Context, now time.Time) (started, fai
 			continue
 		}
 
+		// 归属算在「规则创建者」头上：按人配额若按 schedule:<id> 记，
+		// 一个人建 N 条规则就凭空多出 N 份人均额度——排队那条路就白设了。
+		// 只有老数据里 TriggeredBy 还是 ui/scheduler 时，才退回按规则记。
+		// 审计仍然按 schedule:<id> 记，见下面的 auditAs。
+		actor := strings.TrimSpace(sch.TriggeredBy)
+		if actor == "" || actor == "ui" || actor == "scheduler" || actor == "schedule" {
+			actor = "schedule:" + sch.ID
+		}
 		run, status, rerr := s.startScenarioRun(ctx, startRunRequest{
 			ScenarioID:  sch.ScenarioID,
 			Shards:      sch.Shards,
 			BaseURL:     sch.BaseURL,
 			TriggeredBy: sch.TriggeredBy,
-			// 归属算在这条规则头上（schedule:<id>）：按人配额不该因为「是 cron 发的」就绕过去，
-			// 但也不该让几条互不相干的规则挤在同一个「scheduler」桶里互相挡。
-			Actor: "schedule:" + sch.ID,
+			Actor:       actor,
 		})
 		if rerr != nil {
 			failed++

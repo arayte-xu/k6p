@@ -48,6 +48,14 @@ type Server struct {
 	fails  map[string]*loginFail
 	seenMu sync.Mutex
 	seenAt map[string]time.Time
+	// quotaGate 罩住「查配额 + 占位」这一小段：两个请求各自查到还有空位、
+	// 然后各插一条，就能一起越过上限。它不罩 k6 启动，别把慢操作塞进来。
+	quotaGate sync.Mutex
+	// setupMu 让「空库才能建第一个账号」这件事在并发下也只有一个人做成。
+	setupMu sync.Mutex
+	// streamMu 保护 tickets：SSE 的短票据（见 auth.go）。
+	streamMu sync.Mutex
+	tickets  map[string]streamTicket
 	// launch 让单测换掉「怎么把一条执行跑起来」。队列要验的是调度、
 	// 状态机和顺序，不是 k6 进程；真跑一次要几百毫秒，还会污染测试机的进程表。
 	launch func(*store.Run, int) error
@@ -82,6 +90,7 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		auth:      AuthFromEnv(),
 		fails:     map[string]*loginFail{},
 		seenAt:    map[string]time.Time{},
+		tickets:   map[string]streamTicket{},
 	}
 }
 
@@ -128,6 +137,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}/compare", s.compareRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/export", s.exportReport)
 	mux.HandleFunc("GET /api/v1/runs/{id}/stream", s.stream)
+	// EventSource 不能带请求头：先换一张 60 秒内、只对这一条执行有效的票。
+	mux.HandleFunc("POST /api/v1/runs/{id}/stream-ticket", s.streamTicketHandler)
 
 	mux.HandleFunc("GET /api/v1/schedules", s.listSchedules)
 	mux.HandleFunc("POST /api/v1/schedules", s.createSchedule)
@@ -229,12 +240,17 @@ func (s *Server) authorized(r *http.Request) bool {
 		}
 		return equalToken(got, s.agentTok)
 	case strings.HasPrefix(path, "/api/"):
+		// SSE 的票是「通过鉴权之后换来的短期凭证」，它本身就是这次请求的凭据：
+		// 有票就放行，票对不对、绑定哪条执行由 stream 自己验。
+		if strings.HasSuffix(path, "/stream") && s.hasStreamTicket(r.URL.Query().Get("ticket")) {
+			return true
+		}
 		if s.apiToken == "" {
 			return true
 		}
 		got := bearerToken(r)
 		if got == "" {
-			// EventSource 不能自定义 header，SSE 允许走 query 参数。
+			// 老路子：机器令牌可以走 query（EventSource 不能自定义 header）。
 			got = r.URL.Query().Get("token")
 		}
 		if equalToken(got, s.apiToken) {

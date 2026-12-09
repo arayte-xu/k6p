@@ -560,36 +560,45 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 		}
 		return nil, http.StatusForbidden, fmt.Errorf("%s，不能在这个项目里发起执行", who)
 	}
-	if err := s.checkQuota(ctx, requester, project, plan.TotalVUs); err != nil {
-		var ex *quota.Exceeded
-		if req.Queue && errors.As(err, &ex) && queueableKind(ex.Kind) {
-			return s.enqueueRun(ctx, req, sc, spec, plan.TotalVUs, plan.TotalRPS, requester, project, err)
+	// 配额检查与落库必须在同一把锁里：分开做的话，两个并发请求都会读到
+	// 「还有空位」，然后各插一条，一起越过上限。锁只罩这两步——k6 启动在锁外。
+	s.quotaGate.Lock()
+	quotaErr := s.checkQuota(ctx, requester, project, plan.TotalVUs)
+	if quotaErr == nil {
+		run := &store.Run{
+			ScenarioID:   sc.ID,
+			ScenarioName: sc.Name,
+			Spec:         spec,
+			Mode:         sc.Mode,
+			Env:          spec.Target.Env,
+			PlannedVUs:   plan.TotalVUs,
+			PlannedRPS:   plan.TotalRPS,
+			TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
+			Actor:        requester,
+			ProjectID:    project,
+			Shards:       shardCount(req.Shards),
 		}
-		return nil, http.StatusTooManyRequests, err
-	}
+		// 默认状态 pending 本身就算「进行中」，所以插进去之后下一个请求
+		// 复查配额时就能看见它，不会再放一条进来。
+		if err := s.store.CreateRun(ctx, run); err != nil {
+			s.quotaGate.Unlock()
+			return nil, http.StatusInternalServerError, err
+		}
+		s.quotaGate.Unlock()
 
-	run := &store.Run{
-		ScenarioID:   sc.ID,
-		ScenarioName: sc.Name,
-		Spec:         spec,
-		Mode:         sc.Mode,
-		Env:          spec.Target.Env,
-		PlannedVUs:   plan.TotalVUs,
-		PlannedRPS:   plan.TotalRPS,
-		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
-		Actor:        requester,
-		ProjectID:    project,
-		Shards:       shardCount(req.Shards),
+		if err := s.start(run, run.Shards); err != nil {
+			_ = s.store.SetRunStatus(ctx, run.ID, store.RunFailed, err.Error())
+			return nil, http.StatusConflict, err
+		}
+		return run, http.StatusCreated, nil
 	}
-	if err := s.store.CreateRun(ctx, run); err != nil {
-		return nil, http.StatusInternalServerError, err
-	}
+	s.quotaGate.Unlock()
 
-	if err := s.start(run, run.Shards); err != nil {
-		_ = s.store.SetRunStatus(ctx, run.ID, store.RunFailed, err.Error())
-		return nil, http.StatusConflict, err
+	var ex *quota.Exceeded
+	if req.Queue && errors.As(quotaErr, &ex) && queueableKind(ex.Kind) {
+		return s.enqueueRun(ctx, req, sc, spec, plan.TotalVUs, plan.TotalRPS, requester, project, quotaErr)
 	}
-	return run, http.StatusCreated, nil
+	return nil, http.StatusTooManyRequests, quotaErr
 }
 
 // enqueueRun 把一条执行放进队里，而不是拒绝它。
@@ -904,10 +913,23 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
-	if run, err := s.store.GetRun(r.Context(), runID); err == nil {
-		if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+	run, err := s.store.GetRun(r.Context(), runID)
+	if err != nil {
+		// 以前这里「查不到就当没权限」，照样开一条 200 的流：客户端永远等不到数据，
+		// 也不会知道是自己把 ID 写错了。
+		writeErr(w, http.StatusNotFound, "run not found")
+		return
+	}
+	// 两条路进来：带票（EventSource，票在签发时已经过 guard）或带正常身份（curl /
+	// 控制台里能自定义请求头的场景）。
+	if tok := r.URL.Query().Get("ticket"); tok != "" {
+		rid, ok := s.redeemStreamTicket(tok)
+		if !ok || rid != run.ID {
+			writeErr(w, http.StatusUnauthorized, "票据无效或已过期：重新换一张（POST /api/v1/runs/{id}/stream-ticket）")
 			return
 		}
+	} else if _, ok := s.guard(w, r, run.ProjectID, "view"); !ok {
+		return
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1041,6 +1063,16 @@ func (s *Server) estimate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
+	// 审计里有所有人的动作、来源 IP 和被操作的 ID，没有项目这一列可分片：
+	// 一旦开了隔离或登录，它就不再是「谁都能看的时间线」，只给管理员。
+	t, ok := s.identity(w, r)
+	if !ok {
+		return
+	}
+	if (t.Strict || s.auth.Enabled) && !t.Admin {
+		writeErr(w, http.StatusForbidden, "审计里有所有人的动作与来源 IP，只有管理员能看")
+		return
+	}
 	list, err := s.store.ListAudit(r.Context(), 200)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())

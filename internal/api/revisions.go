@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -80,7 +81,7 @@ func (s *Server) getScenarioRevision(w http.ResponseWriter, r *http.Request) {
 	}
 	cur, err := s.store.GetScenarioRevision(r.Context(), id, rev)
 	if err != nil {
-		if err == store.ErrRevisionNotFound {
+		if errors.Is(err, store.ErrRevisionNotFound) {
 			writeErr(w, http.StatusNotFound, "revision not found")
 			return
 		}

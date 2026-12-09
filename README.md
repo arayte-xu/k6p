@@ -1141,7 +1141,8 @@ GET    /api/v1/runs/{id}/timeline   客户端采样回放（RPS / p95）
 GET    /api/v1/scenarios/{id}/trend   同场景多次执行的走势与判定
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
 GET    /api/v1/runs/{id}/export     导出报告（默认 Markdown；?format=html 离线单文件；?format=json 原始）
-GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
+GET    /api/v1/runs/{id}/stream     SSE 实时流（带 ?ticket= 或已鉴权；token 未配置时无需参数）
+POST   /api/v1/runs/{id}/stream-ticket  换一张 60 秒、只对这一条执行有效的 SSE 短票
 GET    /api/v1/projects             项目目录（含场景数/执行数/今天/进行中/配额）
 POST   /api/v1/projects             建项目（id 必填，重名 409）
 GET    /api/v1/projects/{id}        单项目 + 用量
@@ -1161,7 +1162,7 @@ DELETE /api/v1/users/{actor}        删账号（管理员；不能删自己、�
 GET    /api/v1/agents               压测机列表
 POST   /api/v1/estimate             容量反算
 GET    /api/v1/policy               当前准入策略（生产清单、鉴权开关）
-GET    /api/v1/audit                审计
+GET    /api/v1/audit                审计（开隔离或登录后仅管理员）
 GET    /api/v1/schedules            定时规则列表
 POST   /api/v1/schedules            新建定时规则（生产目标 400）
 PUT    /api/v1/schedules/{id}       改表达式 / 分片 / 开关
@@ -1175,7 +1176,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，45 章）](docs/k6-platform-design.md)
+- [设计方案（完整，46 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

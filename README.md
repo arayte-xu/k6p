@@ -66,6 +66,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 执行归属 | ✅ | 每条执行记 `actor`（`X-K6P-Actor` / `K6P_ACTOR` / 调度器），列表显示发起人；老库自动补列 |
 | 分片放置 | ✅ | 按 VU / 带宽 / 内存三维容量分配，取最紧那一维打分；超容量只告警不拒绝 |
 | 按项目配额 | ✅ | 一套环境同时只压一个执行；项目从场景继承，请求头改不了账 |
+| 项目目录 | ✅ | 项目能列出、能改名、能看用量（场景数/执行数/今天/进行中），只删空项目 |
 | 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 定时执行 | ✅ | 五字段 cron 到点自动发起，与人手发起同一套准入/配额/落库；生产目标不许定时 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
@@ -814,6 +815,45 @@ WARN placement over capacity dimension=net want=327680000 capacity=76500000
 需求侧三个参数都可覆盖：`K6P_PLACE_RESP_KB`（响应体大小）、`K6P_PLACE_MEM_PER_VU_MB`（每 VU 内存），
 每 VU 的 RPS 则由场景的 rate 或 thinkTime 推。估不准的代价是放置偏一点，不会拒绝执行。
 
+## 拼错一个字母，就多出一个项目：项目得是个能查的东西
+
+项目配额（上一节）管住了「一套环境同时被压几份流量」。但 `projectId` 那时还是场景上的一个字符串，
+于是有两个麻烦：**没有地方能看**（checkout 有几个场景、今天跑了几次？只能去查库），
+**拼错不报错**（`checkuot` 和 `checkout` 是两个项目，各算各的额度，谁也不会发现）。
+
+所以项目从字符串变成了目录里的一个对象：
+
+```bash
+curl -X POST localhost:8080/api/v1/projects \
+     -d '{"id":"checkout","name":"结算链路","description":"下单到支付"}'
+curl localhost:8080/api/v1/projects
+```
+
+```
+ID        Name      scenarios  runs  active  today  maxActive
+default   default   0          0     0       0      2
+checkout  结算链路   3          5     1       5      2
+search    搜索服务   1          1     0       1      2
+```
+
+控制台多了「项目」一页，每行能「切到 / 改名 / 删除」，`进行中` 与 `配额` 直接画成 `1/2`、`5/20`。
+
+![项目页](docs/assets/ui-projects.png)
+
+两个设计选择值得写下来：
+
+1. **引用即登记。** 场景第一次写 `projectId: "checkout"` 时，服务端自动把它加进目录
+   （`INSERT ... ON CONFLICT DO NOTHING`，幂等、不覆盖已改过的名字）。反过来「项目不存在请先创建」
+   的结果是：大家为跑一次压测随口建个项目，目录里躺满 `test1`。门槛该放在「谁来看」，不该放在「谁来跑」。
+2. **只删空项目。** 还有场景或执行引用时，删除返回 409 并报数量：
+   `项目 search 还有 1 个场景、1 条执行，先清空再删`。因为 `project_id` 是字符串不是外键，
+   删掉目录那条下次一引用又会被自动建回来——删了等于没删，还多了一段没人知道的历史。
+
+`today` 按**自然日零点**算，和日配额同一个口径，否则页面上的「今天 3 次」和配额算的「最近 24 小时」
+对不上时没人能解释。`maxActive`/`maxDaily` 一起返回，前端才画得出「还剩多少」而不是只有「现在多少」。
+
+这一层**不是权限**：没有成员、没有可见性隔离，谁都能看、能改名。真正的多租户要等账号体系。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -853,6 +893,11 @@ GET    /api/v1/scenarios/{id}/trend   同场景多次执行的走势与判定
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
 GET    /api/v1/runs/{id}/export     导出报告（默认 Markdown；?format=html 离线单文件；?format=json 原始）
 GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
+GET    /api/v1/projects             项目目录（含场景数/执行数/今天/进行中/配额）
+POST   /api/v1/projects             建项目（id 必填，重名 409）
+GET    /api/v1/projects/{id}        单项目 + 用量
+PUT    /api/v1/projects/{id}        改名 / 改备注
+DELETE /api/v1/projects/{id}        只删空项目（有引用 409，default 不可删）
 GET    /api/v1/agents               压测机列表
 POST   /api/v1/estimate             容量反算
 GET    /api/v1/policy               当前准入策略（生产清单、鉴权开关）
@@ -870,13 +915,13 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，38 章）](docs/k6-platform-design.md)
+- [设计方案（完整，39 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、真正的多租户（项目实体与可见性隔离；按人/按项目配额已有）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、真正的多租户（成员与可见性隔离；项目目录、按人/按项目配额已有）
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

@@ -140,6 +140,85 @@ async function route(view, id) {
 
 /* ------------------------------------------------------------------ 概览 */
 
+// 场景历史趋势：单次报告看「这次行不行」，趋势看「一路在变差还是就这一次抖了」。
+async function loadScenarioTrend(scenarioId) {
+  const box = document.getElementById('trend');
+  if (!box) return;
+  let tr;
+  try {
+    tr = await api('/api/v1/scenarios/' + encodeURIComponent(scenarioId) + '/trend');
+  } catch (e) {
+    return;
+  }
+  const pt = tr.points || [];
+  const cls = { rising: 'fail', falling: 'pass', stable: 'pass', insufficient: 'doubtful' }[tr.verdict] || '';
+  const label = { rising: '在变慢', falling: '在变快', stable: '平稳', insufficient: '数据不足' }[tr.verdict] || tr.verdict;
+
+  box.innerHTML = `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">历史趋势 <span class="tag ${cls}">${esc(label)}</span></h3>
+        <span class="muted" style="font-size:12px">最近 ${pt.length} 次已完成执行 · 纵轴 p95</span>
+      </div>
+      <div style="margin-bottom:10px">${esc(tr.summary || '')}</div>
+      ${pt.length >= 2 ? `<canvas id="trend-chart" width="1200" height="200" style="height:200px"></canvas>` : ''}
+      ${pt.length ? `<table style="margin-top:12px">
+        <thead><tr><th>时间</th><th>p95</th><th>p99</th><th>RPS</th><th>错误率</th><th>结论</th></tr></thead>
+        <tbody>${pt.map(p => `<tr>
+          <td class="mono" style="font-size:12px">${esc((p.at || '').slice(0, 16).replace('T', ' '))}</td>
+          <td class="num">${fmt(p.p95, 1)} ms</td>
+          <td class="num">${fmt(p.p99, 1)} ms</td>
+          <td class="num">${fmt(p.rps, 1)}</td>
+          <td class="num">${((p.errorRate || 0) * 100).toFixed(2)}%</td>
+          <td>${statusTag(p.conclusion)}</td>
+        </tr>`).join('')}</tbody>
+      </table>` : `<div class="muted">还没有已完成的执行。</div>`}
+    </div>`;
+
+  drawTrendChart(pt);
+}
+
+function drawTrendChart(points) {
+  const canvas = document.getElementById('trend-chart');
+  if (!canvas || points.length < 2) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const vals = points.map(p => p.p95 || 0);
+  const max = Math.max(...vals, 1);
+  const min = Math.min(...vals, 0);
+  const span = Math.max(max - min, 1);
+
+  ctx.strokeStyle = 'rgba(42,50,61,.8)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = (h / 4) * i;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const x = i => (i / (points.length - 1)) * (w - 16) + 8;
+  const y = v => h - ((v - min) / span) * (h - 24) - 12;
+
+  ctx.beginPath();
+  points.forEach((p, i) => {
+    i === 0 ? ctx.moveTo(x(i), y(p.p95 || 0)) : ctx.lineTo(x(i), y(p.p95 || 0));
+  });
+  ctx.strokeStyle = '#4f9cf9';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  points.forEach((p, i) => {
+    ctx.beginPath();
+    ctx.arc(x(i), y(p.p95 || 0), 3, 0, Math.PI * 2);
+    ctx.fillStyle = p.conclusion === 'pass' ? '#3fb950' : p.conclusion === 'fail' ? '#f85149' : '#d29922';
+    ctx.fill();
+  });
+}
+
 async function renderDash() {
   app.innerHTML = `<div class="muted">加载中…</div>`;
   let stats = {}, runs = [], policy = {};
@@ -313,7 +392,10 @@ async function renderScenarioEditor(id) {
         <div id="preview" class="muted">点「校验」或「看编译产物」后，这里会显示生成的 k6 脚本。</div>
       </div>
     </div>
+    ${scenario ? `<div id="trend" style="margin-top:16px"></div>` : ''}
   `;
+
+  if (scenario) loadScenarioTrend(scenario.ID);
 
   const hint = document.getElementById('hint');
   const preview = document.getElementById('preview');

@@ -53,6 +53,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 自动熔断 | ✅ | 窗口错误率 / p95 连续越线主动停，原因写进洞察与报告，不拿生产做破坏性试验 |
 | 长稳（soak）判据 | ✅ | 客户端 p95 时间线算漂移、斜率、变异系数，判 stable / degrading / noisy |
 | 拐点检测 | ✅ | 同一条时间线上找突变时刻，渐变（线性爬升）不报，拐点标在压力曲线上 |
+| 历史趋势 | ✅ | 同场景最近若干次执行按 p95 排一条线，识别单次突变与缓慢爬升 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -259,6 +260,29 @@ curl -s localhost:8080/api/v1/runs/<id>/report | jq '.changePoint'
   判据比较两个模型的残差：两段均值模型的残差必须小于一条直线模型的一半，否则认为变化是渐进的，交给 soak 的斜率描述。实测同一批线性数据（20→45ms）拐点为 `null`、soak 为 `degrading`，语义不重叠。
 - **每段至少 10 个点、总量至少 30 个点**。切得太碎时「两段均值差」本身就没有统计意义。
 
+## 同场景的历史趋势
+
+单次报告回答「这次行不行」，基线对比回答「比上次差多少」，趋势回答第三个问题：
+**「一路在变差，还是就这一次抖了」**。场景编辑页底部打开就有，也可以直接调接口：
+
+```bash
+curl -s localhost:8080/api/v1/scenarios/<id>/trend | jq '.verdict, .summary'
+# "rising"
+# "在缓慢变慢：最近 4 次 p95 连续走高，累计 +23%（最新 19.1ms）"
+```
+
+两套判据，各抓一种形状：
+
+| 形状 | 判据 | 结论 |
+|---|---|---|
+| 单次明显回退 | 最新一次 p95 与最近 5 次中位数比 ≥ +20% | `rising` |
+| 缓慢爬升 | 最近 4 次单调走高且累计 ≥ +15% | `rising`（文案写「缓慢」） |
+| 都在区间内 | 以上都不满足 | `stable` |
+
+第二套判据是为真实场景加的：每次都只涨 9%，永远碰不到 20% 的线，但三次下来已经 +23%，
+报告次次「达标」，人却感觉系统在变慢。基线用中位数并排除最新一次自身，避免自己污染自己；
+只统计 `completed` 的执行——`aborted` 的 p95 只覆盖停止前一段，混进来会出现假断崖。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -290,6 +314,7 @@ POST   /api/v1/runs/{id}/stop
 GET    /api/v1/runs/{id}/report     结论报告（含观测段）
 GET    /api/v1/runs/{id}/observe    只取服务端时间线与相关性
 GET    /api/v1/runs/{id}/timeline   客户端采样回放（RPS / p95）
+GET    /api/v1/scenarios/{id}/trend   同场景多次执行的走势与判定
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
 GET    /api/v1/runs/{id}/export     导出 Markdown（?format=json 回原始报告）
 GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
@@ -305,7 +330,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## 文档
 
-- [设计方案（完整，21 章）](docs/k6-platform-design.md)
+- [设计方案（完整，22 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

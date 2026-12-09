@@ -71,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/scenarios/{id}", s.deleteScenario)
 	mux.HandleFunc("POST /api/v1/scenarios/{id}/compile", s.compileScenario)
 	mux.HandleFunc("POST /api/v1/scenarios/{id}/validate", s.validateScenario)
+	mux.HandleFunc("GET /api/v1/scenarios/{id}/trend", s.scenarioTrend)
 	mux.HandleFunc("POST /api/v1/validate", s.validateSpecBody)
 	mux.HandleFunc("POST /api/v1/compile", s.compileSpecBody)
 

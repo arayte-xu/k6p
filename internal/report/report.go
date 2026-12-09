@@ -43,7 +43,7 @@ type Report struct {
 	Soak *SoakReport `json:"soak,omitempty"`
 	// ChangePoint 是 p95 时间线上最显著的拐点，没有显著拐点时不出现。
 	ChangePoint *ChangePoint `json:"changePoint,omitempty"`
-	GeneratedAt time.Time   `json:"generatedAt"`
+	GeneratedAt time.Time    `json:"generatedAt"`
 }
 
 // Build 汇总分片摘要并复算阈值。

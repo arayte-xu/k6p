@@ -428,8 +428,54 @@ func (s *Server) observeSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// runTimeline 回放一次执行的客户端时间线。
+// scenarioTrend 给出同一场景最近若干次已完成执行的走势。
 //
+// 只取 completed：aborted / failed 的 p95 只覆盖停止前的一段，混进趋势图会出现假断崖。
+func (s *Server) scenarioTrend(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetScenario(r.Context(), id); err != nil {
+		writeErr(w, http.StatusNotFound, "scenario not found")
+		return
+	}
+
+	runs, err := s.store.ListRuns(r.Context(), id, 60)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	pts := make([]report.TrendPoint, 0, 20)
+	for _, run := range runs {
+		if run.Status != store.RunCompleted {
+			continue
+		}
+		shards, err := s.store.ListShards(r.Context(), run.ID)
+		if err != nil {
+			continue
+		}
+		rep := report.Build(&run, shards, nil)
+		if rep.Aggregate == nil {
+			continue
+		}
+		pts = append(pts, report.TrendPoint{
+			RunID:      run.ID,
+			At:         run.StartedAt,
+			P95:        rep.Aggregate.Overall.P95,
+			P99:        rep.Aggregate.Overall.P99,
+			RPS:        rep.Aggregate.RPS,
+			ErrorRate:  rep.Aggregate.ErrorRate,
+			Conclusion: rep.Conclusion,
+			Status:     string(run.Status),
+		})
+		if len(pts) >= 20 {
+			break
+		}
+	}
+
+	writeJSON(w, http.StatusOK, report.BuildTrend(id, pts))
+}
+
+// runTimeline 回放一次执行的客户端时间线。
 // 采样是常开的，所以历史执行也能画出 RPS / p95 曲线；没有这个接口，
 // 打开一条已结束的执行只会看到一张空白画布。
 func (s *Server) runTimeline(w http.ResponseWriter, r *http.Request) {

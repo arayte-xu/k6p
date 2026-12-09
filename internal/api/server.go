@@ -15,6 +15,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
 	"github.com/arayte-xu/k6p/internal/quota"
+	"github.com/arayte-xu/k6p/internal/retention"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/web"
 )
@@ -26,6 +27,7 @@ type Server struct {
 	ai        *ai.Client
 	policy    *policy.Policy
 	quota     quota.Limits
+	retention retention.Policy
 	apiToken  string
 	agentTok  string
 	version   string
@@ -51,6 +53,7 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		ai:        ai.NewFromEnv(),
 		policy:    policy.FromEnv(),
 		quota:     quota.FromEnv(),
+		retention: retention.FromEnv(),
 		apiToken:  strings.TrimSpace(os.Getenv("K6P_API_TOKEN")),
 		agentTok:  strings.TrimSpace(os.Getenv("K6P_AGENT_TOKEN")),
 		version:   version,

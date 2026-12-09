@@ -496,14 +496,142 @@ func (s *Store) ListAudit(ctx context.Context, limit int) ([]Audit, error) {
 }
 
 // CountRunsSince 统计 since 之后创建的执行数（配额用「今天第几次」）。
+//
+// 故意不在 SQL 里比字符串：created_at 是 RFC3339Nano，小数位会被裁掉尾零，
+// 于是 "…00Z" 和 "…00.5Z" 的字典序和时间序是反的，跨零点那半秒会算错。
+// 执行表最多几千行，读出来在 Go 里比时间既准确又好读。
 func (s *Store) CountRunsSince(ctx context.Context, since time.Time) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM test_run WHERE created_at >= ?`, since.UTC().Format(time.RFC3339Nano)).Scan(&n)
+	rows, err := s.db.QueryContext(ctx, `SELECT created_at FROM test_run`)
 	if err != nil {
 		return 0, fmt.Errorf("store: count runs since: %w", err)
 	}
-	return n, nil
+	defer rows.Close()
+
+	n := 0
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return 0, fmt.Errorf("store: count runs since: %w", err)
+		}
+		if t := parseTime(s); t != nil && !t.Before(since) {
+			n++
+		}
+	}
+	return n, rows.Err()
+}
+
+// DeleteRunsEndedBefore 删掉 cutoff 之前结束的终态执行，连带分片、洞察与时间线。
+//
+// 为什么要连时间线一起删：run_sample 没有外键，删了 test_run 而留下采样，
+// 就是一批永远不会被读到的死数据——比不删更糟，因为没人知道它在。
+// 返回「删掉几条执行 + 顺带删了几个采样点」：整条删除时时间线是一起走的，
+// 如果只在结果里报执行数，日志会显示「采样 0 个」，看起来像没生效。
+func (s *Store) DeleteRunsEndedBefore(ctx context.Context, cutoff time.Time) (runs, samples int64, err error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, ended_at FROM test_run WHERE status IN ('completed','failed','sync_failed','aborted','orphaned')`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: list expired runs: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id, ended string
+		if err := rows.Scan(&id, &ended); err != nil {
+			rows.Close()
+			return 0, 0, fmt.Errorf("store: scan expired run: %w", err)
+		}
+		if t := parseTime(ended); t != nil && t.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("store: list expired runs: %w", err)
+	}
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: prune runs: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var n, samp int64
+	for _, id := range ids {
+		res, err := tx.ExecContext(ctx, `DELETE FROM run_sample WHERE run_id = ?`, id)
+		if err != nil {
+			return 0, 0, fmt.Errorf("store: prune samples of %s: %w", id, err)
+		}
+		if c, err := res.RowsAffected(); err == nil {
+			samp += c
+		}
+		for _, q := range []string{
+			`DELETE FROM test_run_shard WHERE run_id = ?`,
+			`DELETE FROM insight WHERE run_id = ?`,
+			`DELETE FROM test_run WHERE id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return 0, 0, fmt.Errorf("store: prune run %s: %w", id, err)
+			}
+		}
+		n++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("store: prune runs: %w", err)
+	}
+	return n, samp, nil
+}
+
+// DeleteSamplesBefore 只删过期的采样点，执行记录与结论保留。
+//
+// ts_ms 是整数毫秒，这里可以直接在 SQL 里比，不存在字符串格式问题。
+func (s *Store) DeleteSamplesBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM run_sample WHERE ts_ms < ?`, cutoff.UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("store: prune samples: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// DeleteAuditBefore 删掉过期的审计记录。
+// 审计的 created_at 同样是 RFC3339Nano，所以按 Go 侧解析挑选，再批量删。
+func (s *Store) DeleteAuditBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, created_at FROM audit`)
+	if err != nil {
+		return 0, fmt.Errorf("store: list expired audit: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id, created string
+		if err := rows.Scan(&id, &created); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("store: scan expired audit: %w", err)
+		}
+		if t := parseTime(created); t != nil && t.Before(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("store: list expired audit: %w", err)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: prune audit: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM audit WHERE id = ?`, id); err != nil {
+			return 0, fmt.Errorf("store: prune audit %s: %w", id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: prune audit: %w", err)
+	}
+	return int64(len(ids)), nil
 }
 
 // Stats 返回首页需要的几个计数。

@@ -63,6 +63,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 密钥库 | ✅ | spec 只写 `secretRef`，密钥在控制面解析后注入 k6；解析不到就拒绝发起，不带着空密钥打 |
 | 采样重建 | ✅ | 摘要缺失（被中止 / 控制面被杀）时用实时采样推算 KPI，全链路标「估算」且不参与判定 |
 | 配额 | ✅ | 同时进行中 / 当天次数 / 单次 VU 三条上限，越界 429 且不落库；默认不限 |
+| 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -152,6 +153,9 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_MAX_ACTIVE_RUNS` | 同时进行中的执行数上限，默认 0（不限） |
 | `K6P_MAX_DAILY_RUNS` | 当天发起的执行数上限，默认 0（不限） |
 | `K6P_MAX_VUS_PER_RUN` | 单次执行的总 VU 上限，默认 0（不限） |
+| `K6P_RETAIN_RUN_DAYS` | 终态执行（含分片 / 洞察 / 时间线）保留天数，默认 0（永久） |
+| `K6P_RETAIN_SAMPLE_DAYS` | 只保留这么久的采样时间线，默认 0（永久） |
+| `K6P_RETAIN_AUDIT_DAYS` | 审计日志保留天数，默认 0（永久） |
 | `K6P_WEBHOOK_URL` / `K6P_WEBHOOK_FORMAT` | 执行结束通知，格式 `feishu` / `dingtalk` / `wecom` / 留空为 `{"text":...}` |
 | `K6P_PUBLIC_URL` | 通知里的详情链接前缀，例如 `https://k6p.internal` |
 | `K6P_SECRET_<名字>` / `K6P_SECRETS_FILE` | 签名密钥：前者一个变量一把，后者指向 `{"名字": "值"}` 的 JSON 文件 |
@@ -586,6 +590,35 @@ K6P_MAX_VUS_PER_RUN=300 ./bin/k6p-server -addr :8080 -db k6p.db -work runs
    而不是等人撞一次 429 才知道。
 
 配额只覆盖控制面发起的执行；`k6p run` 走本机临时库，不存在「同时几个在跑」这个状态，不做假检查。
+
+## 数据库会不会长到撑爆
+
+会，而且涨的不是执行记录，是时间线：一个 30 分钟的长稳执行，光客户端四个序列就是七千多个点，
+开着服务端观测还要再来一遍。执行记录本身只有几百字节，表里 99% 的行是 `run_sample`。
+「一天跑几次」的开发期看不出问题，十个人天天跑长稳的第二个月才会爆。
+
+三条独立的保留期，默认全关（永久保留）：
+
+```bash
+K6P_RETAIN_RUN_DAYS=90 \
+K6P_RETAIN_SAMPLE_DAYS=30 \
+K6P_RETAIN_AUDIT_DAYS=180 ./bin/k6p-server -addr :8080 -db k6p.db -work runs -maintain 6h
+```
+
+启动时会先跑一次清理，之后每 `-maintain` 一次（默认 6h）：
+
+```
+level=INFO msg="retention enabled" runs=90d samples=30d audit=180d
+level=INFO msg="retention: cleaned" runs=1 samples=61 audit=1
+```
+
+两条硬规则：
+
+1. **只删终态执行。** 还在 `pending / running` 的哪怕很老也不动，它可能正被人盯着看曲线。
+2. **删执行就连时间线一起删。** `run_sample` 没有外键，只删父记录会留下一批永远读不到、
+   也永远不会消失的死数据——这种问题不报错，只是让文件慢慢变大。
+
+控制台首页会显示当前生效的保留期（`docs/assets/ui-retention.png`），只在这条开了时出现。
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -638,7 +671,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，32 章）](docs/k6-platform-design.md)
+- [设计方案（完整，33 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

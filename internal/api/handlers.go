@@ -858,7 +858,13 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		// 前端据此提示「还需要几个审批人」，别让人填一个就被拒。
 		"prodApprovals": s.policy.ProdApprovals,
 		// 配额现状给首页显示「进行中 1/4 · 今日 3/20」。
-		"quota":     s.quotaSnapshot(r.Context()),
+		"quota": s.quotaSnapshot(r.Context()),
+		// 保留期按天给，0 表示永久保留；前端只在这条开了的时候显示。
+		"retention": map[string]int{
+			"runs":    int(s.retention.Runs.Hours() / 24),
+			"samples": int(s.retention.Samples.Hours() / 24),
+			"audit":   int(s.retention.Audit.Hours() / 24),
+		},
 		"apiAuth":   s.apiToken != "",
 		"agentAuth": s.agentTok != "",
 	})

@@ -292,6 +292,15 @@ async function renderDash() {
   }
   if (policy.apiAuth) guards.push(`<span class="tag pass">访问控制</span>`);
   if (policy.agentAuth) guards.push(`<span class="tag pass">Agent 令牌</span>`);
+  // 保留期：只在开了的时候出现，0 天＝永久保留，不用写出来占地方。
+  const rt = policy.retention || {};
+  const rtItems = [];
+  if (rt.runs > 0) rtItems.push(`执行 ${rt.runs} 天`);
+  if (rt.samples > 0) rtItems.push(`采样 ${rt.samples} 天`);
+  if (rt.audit > 0) rtItems.push(`审计 ${rt.audit} 天`);
+  if (rtItems.length) {
+    guards.push(`<span class="tag">数据保留</span><span class="muted">${rtItems.join(' · ')}，过期由后台清理</span>`);
+  }
 
   // 配额：只显示开了的那几条。超了用橙色标签，让人知道下一次发起会被 429。
   const q = policy.quota || {};

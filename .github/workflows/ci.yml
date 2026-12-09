@@ -244,4 +244,48 @@ jobs:
           jq -r '.[]? | select(.Action=="run.quota_denied") | .Detail' /tmp/q-audit.json | head -n 2
           grep -q 'run.quota_denied' /tmp/q-audit.json || {
             echo "::error::审计里没有配额拒绝记录，事后无法解释为什么不让人跑"; exit 1; }
+      - name: 开了保留期后过期数据应被清掉
+        run: |
+          # 先起一次让控制面建表，再塞两份过期数据（一条老执行 + 一个老采样），
+          # 然后带保留期重启：过期的那条没了，新的那条还在。
+          ./bin/k6p-server -addr :18096 -db /tmp/k6p-ret.db -work /tmp/runs-ret > /tmp/ret-init.log 2>&1 &
+          INIT_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18096/healthz >/dev/null && break; sleep 0.5; done
+          kill "$INIT_PID"; sleep 1
+
+          sqlite3 /tmp/k6p-ret.db "
+            INSERT INTO test_run (id,scenario_id,scenario_name,spec_json,status,created_at,ended_at)
+              VALUES ('run_old','scn_x','老场景','{}','completed','2026-01-01T00:00:00Z','2026-01-01T00:10:00Z');
+            INSERT INTO test_run (id,scenario_id,scenario_name,spec_json,status,created_at,ended_at)
+              VALUES ('run_fresh','scn_x','新场景','{}','completed',strftime('%Y-%m-%dT%H:%M:%SZ','now'),strftime('%Y-%m-%dT%H:%M:%SZ','now'));
+            INSERT INTO run_sample (run_id,series,ts_ms,value,unit)
+              VALUES ('run_old','client.rps',1767225600000,10,'');
+            INSERT INTO run_sample (run_id,series,ts_ms,value,unit)
+              VALUES ('run_fresh','client.rps',CAST(strftime('%s','now') AS INTEGER)*1000,20,'');
+          "
+          test "$(sqlite3 /tmp/k6p-ret.db 'SELECT COUNT(*) FROM run_sample')" = "2" || {
+            echo "::error::过期数据没塞进去"; exit 1; }
+
+          K6P_RETAIN_RUN_DAYS=7 K6P_RETAIN_SAMPLE_DAYS=7 K6P_RETAIN_AUDIT_DAYS=30 \
+            ./bin/k6p-server -addr :18096 -db /tmp/k6p-ret.db -work /tmp/runs-ret -maintain 1s \
+            > /tmp/ret.log 2>&1 &
+          RET_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18096/healthz >/dev/null && break; sleep 0.5; done
+          sleep 3
+          grep -q 'retention: cleaned' /tmp/ret.log || {
+            echo "::error::清理没跑起来"; cat /tmp/ret.log; exit 1; }
+
+          IDS=$(curl -sf http://127.0.0.1:18096/api/v1/runs | jq -r '.[].ID' | sort | tr '\n' ' ')
+          echo "剩下的执行: $IDS"
+          test "$IDS" = "run_fresh " || {
+            echo "::error::过期执行没被删或新执行被误删"; cat /tmp/ret.log; exit 1; }
+          test "$(sqlite3 /tmp/k6p-ret.db "SELECT COUNT(*) FROM run_sample WHERE run_id='run_old'")" = "0" || {
+            echo "::error::执行删了但时间线还留着"; exit 1; }
+          test "$(sqlite3 /tmp/k6p-ret.db "SELECT COUNT(*) FROM run_sample WHERE run_id='run_fresh'")" = "1" || {
+            echo "::error::新执行的时间线被误删"; exit 1; }
+
+          curl -sf http://127.0.0.1:18096/api/v1/policy | jq -c '.retention'
+          test "$(curl -sf http://127.0.0.1:18096/api/v1/policy | jq -r '.retention.runs')" = "7" || {
+            echo "::error::policy 没暴露保留期"; exit 1; }
+          kill "$RET_PID" || true
 

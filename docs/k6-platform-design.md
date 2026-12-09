@@ -2210,3 +2210,94 @@ $ curl -s localhost:18088/api/v1/policy | jq -c .quota
 57. **先在计划之后、落库之前拦。** 一开始把检查放在 handler 最前面，结果拿不到 `plan.TotalVUs`
     （单次 VU 是对模型求值出来的，不是 spec 里的字面量），只能检查前两条；
     挪到 `BuildPlan` 之后才三条齐活——**校验点的位置本身就是需求的一部分**。
+
+---
+
+## 33. 数据保留：数据库会不会长到撑爆
+
+### 33.1 增长的不是执行记录，是时间线
+
+一次 30 分钟的长稳执行，客户端四个序列（rps / p95 / error_rate / vus）按秒采样就是七千多个点；
+开着服务端观测，每个 Prometheus 指标再来一遍。执行记录本身只有几百字节，
+但表里 99% 的行是 `run_sample`。
+
+这件事在「一天跑几次」的开发期完全看不出来，在「十个人天天跑长稳」的第二个月才会爆：
+SQLite 文件几十个 G，备份变慢，`SELECT` 开始扫不动的索引。
+
+### 33.2 三条独立的保留期
+
+| 变量 | 删什么 | 为什么单独一条 |
+| --- | --- | --- |
+| `K6P_RETAIN_RUN_DAYS` | 终态执行的整条记录（分片 / 洞察 / 时间线） | 最彻底，也最影响历史趋势 |
+| `K6P_RETAIN_SAMPLE_DAYS` | 只删时间线，执行与结论保留 | 想留历史对比、又不想留曲线时的选择 |
+| `K6P_RETAIN_AUDIT_DAYS` | 审计日志 | 合规常见口径是 180 天 |
+
+**默认都是 0，也就是永久保留。** 理由和配额一样：删数据的默认值不能是「删」。
+打开只需要在启动前给环境变量，或者直接写进 systemd unit：
+
+```bash
+K6P_RETAIN_RUN_DAYS=90 K6P_RETAIN_SAMPLE_DAYS=30 K6P_RETAIN_AUDIT_DAYS=180 \
+  ./bin/k6p-server -addr :8080 -db k6p.db -work runs
+```
+
+清理间隔是 `-maintain`（默认 6h）。启动时立刻跑一次——改小了保留期之后，
+你希望在下一条日志里看到它生效，而不是等六个小时。
+
+### 33.3 实现
+
+`internal/retention` 只认三个删除方法，不认识 SQL：
+
+```go
+type Policy struct {
+	Runs    time.Duration // 0 = 永久
+	Samples time.Duration
+	Audit   time.Duration
+}
+
+func FromEnv() Policy
+func (p Policy) Clean(ctx context.Context, st Store, now time.Time) (Result, error)
+```
+
+`Result` 报三个数：删了几条执行、几个采样点、几条审计。`k6p-server` 里一个 `janitor` goroutine
+按 ticker 调它，失败只 `Warn` 不退出——维护任务不该让控制面停摆，下个周期会重试。
+
+### 33.4 两条硬规则
+
+1. **只删终态执行。** 状态是 `completed / failed / sync_failed / aborted / orphaned` 且 `ended_at` 早于 cutoff。
+   还在 `pending / running` 的执行哪怕 `created_at` 很老也不动——它可能正被别人盯着看曲线。
+2. **删执行就连时间线一起删。** `run_sample` 没有外键（写采样是热路径，不想为它付外键开销），
+   所以只能显式删。留着「父记录没了、子记录还在」的采样是最糟的状态：永远读不到，也永远不消失。
+
+### 33.5 实测
+
+一条 2026-11-01 结束、带 61 个采样点的执行 + 一条过期审计，控制面按 7 天 / 1 天 / 30 天启动：
+
+```
+level=INFO msg="retention enabled" runs=7d samples=1d audit=30d
+level=INFO msg="retention: cleaned" runs=1 samples=61 audit=1
+```
+
+库里核对：`test_run` 0 行、`run_sample` 0 行、`audit` 剩 5 行（都是 30 天内的）。
+
+控制台首页（`docs/assets/ui-retention.png`）：安全策略卡里多一行
+「数据保留 执行 7 天 · 采样 1 天 · 审计 30 天，过期由后台清理」——
+这条只在开了的时候出现，默认部署看不到它。
+
+### 33.6 边界
+
+- **不做归档。** 过期就是删，不搬到冷存储。真要长期存档，正确做法是定期导 HTML 报告（已经有这个能力），
+  而不是在 SQLite 里做分层存储。
+- **不做 VACUUM。** 删行不缩文件，SQLite 会把页留着自己复用。这是好事（后续写入不用再向系统要空间），
+  真需要缩的时候手工 `VACUUM` 一次即可，别放进每 6 小时的循环里——那会把库锁住很久。
+- **审计不是不可篡改日志。** 它是运维追溯用的，不是合规存证。要存证得外发（webhook 已有）。
+
+### 33.7 踩坑
+
+58. **别在 SQL 里比 RFC3339Nano 字符串。** `created_at` 用 `time.RFC3339Nano` 存，
+    小数位的尾零会被裁掉，于是 `…00Z` 和 `…00.5Z` 的字典序是反的：跨零点那半秒会被算到前一天。
+    配额里的「今日第几次」就踩了这个坑，最后改成读出来在 Go 里比时间（执行表几千行，够快）。
+59. **有父无子是隐藏的死数据。** 第一版只 `DELETE FROM test_run`，采样全留着。
+    它不会报错，也不会被任何查询读到，只会让文件慢慢变大——**没人发现的问题比报错更难修**。
+60. **日志要报「一起删了多少」。** 整条删除时时间线是连带走的，如果 `Result.Samples` 只统计
+    「单独删采样」那条路径，日志会打印 `samples=0`，运维看到的第一反应是「清理没生效」。
+    现在 `DeleteRunsEndedBefore` 返回执行数 + 连带采样数，两者相加后再报。

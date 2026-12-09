@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/notify"
 	"github.com/arayte-xu/k6p/internal/recover"
 	"github.com/arayte-xu/k6p/internal/report"
+	"github.com/arayte-xu/k6p/internal/retention"
 	"github.com/arayte-xu/k6p/internal/store"
 )
 
@@ -31,6 +33,7 @@ func main() {
 	maxShards := flag.Int("max-shards", 16, "单次执行允许的最大分片数（本机进程数上限）")
 	k6Bin := flag.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
 	agents := flag.String("agents", "", "远程压测机列表，逗号分隔，形如 http://10.0.0.11:9090,http://10.0.0.12:9090")
+	maintain := flag.Duration("maintain", 6*time.Hour, "数据保留清理的间隔（仅在配置了保留期时生效）")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -110,6 +113,14 @@ func main() {
 		log.Info("webhook enabled", "format", defaultStr(os.Getenv("K6P_WEBHOOK_FORMAT"), "raw"))
 	}
 
+	// 数据保留：默认三条都不开（永久保留），开了就按各自的天数定期清理。
+	// 第一时间先跑一次，让「保留期改小了」这件事在启动日志里立刻可见，而不是等 6 小时。
+	if pol := retention.FromEnv(); pol.Active() {
+		log.Info("retention enabled",
+			"runs", durDays(pol.Runs), "samples", durDays(pol.Samples), "audit", durDays(pol.Audit))
+		go janitor(ctx, st, pol, *maintain, log)
+	}
+
 	srv := api.New(st, orch, version, k6Version, log)
 
 	httpSrv := &http.Server{
@@ -142,6 +153,41 @@ func main() {
 		log.Error("shutdown", "err", err)
 	}
 	log.Info("bye")
+}
+
+// janitor 定期清理过期数据。定时器的第一跳立刻执行，之后按 interval 走。
+//
+// 清理失败只记日志不退出：维护任务不应该让控制面停摆，下一个周期会重试。
+func janitor(ctx context.Context, st *store.Store, pol retention.Policy, interval time.Duration, log *slog.Logger) {
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		res, err := pol.Clean(ctx, st, time.Now())
+		switch {
+		case err != nil:
+			log.Warn("retention failed", "err", err)
+		case res.Empty():
+			log.Debug("retention: nothing to clean")
+		default:
+			log.Info("retention: cleaned", "runs", res.Runs, "samples", res.Samples, "audit", res.Audit)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// durDays 把保留期打成「30d」这种日志里一眼能懂的形式。
+func durDays(d time.Duration) string {
+	if d <= 0 {
+		return "keep"
+	}
+	return strconv.Itoa(int(d.Hours()/24)) + "d"
 }
 
 // parseAgents 解析 -agents 参数，ID 用主机部分，便于在 UI 上区分。

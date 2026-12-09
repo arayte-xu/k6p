@@ -31,11 +31,27 @@ function token() {
   try { return localStorage.getItem('k6p.token') || ''; } catch (e) { return ''; }
 }
 
-/* 「我是谁」：控制台没有登录体系，身份是自报的，存在 localStorage。
+/* 会话令牌：登录成功后由服务端发一次，存在 localStorage。
+   它比手填的名字强：服务端每次请求都回库校验，退出登录、改密码、删账号都立刻失效。 */
+function session() {
+  try { return localStorage.getItem('k6p.session') || ''; } catch (e) { return ''; }
+}
+function setSession(v) {
+  try {
+    if (v) localStorage.setItem('k6p.session', v);
+    else localStorage.removeItem('k6p.session');
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+
+/* 「我是谁」：服务端登录体系关着时，身份只能是自报的，存在 localStorage。
    它决定执行记录算在谁头上、按人配额算给谁——不是鉴权，别拿它当权限。 */
 function actor() {
   try { return localStorage.getItem('k6p.actor') || ''; } catch (e) { return ''; }
 }
+
+/* 启动时从 /auth/status 拿到的「这个部署要不要登录」。默认按关闭处理：
+   服务端不可达时也不会硬弹一个登录框挡住整个控制台。 */
+const authInfo = { enabled: false, actor: '', admin: false, source: '', strict: false };
 
 /* project 是「我现在看哪个项目」。它只影响概览上的项目配额读数，
    执行归哪个项目由场景决定——请求头改不了执行归属，那是故意的。 */
@@ -45,10 +61,15 @@ function project() {
 
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+  const s = session();
   const t = token();
-  if (t) headers['Authorization'] = 'Bearer ' + t;
-  const who = actor();
-  if (who) headers['X-K6P-Actor'] = who;
+  if (s) headers['Authorization'] = 'Bearer ' + s;
+  else if (t) headers['Authorization'] = 'Bearer ' + t;
+  // 登录之后身份由令牌决定，再带名字头只会让人以为「改个名字就能换身份」。
+  if (!s) {
+    const who = actor();
+    if (who) headers['X-K6P-Actor'] = who;
+  }
   const proj = project();
   if (proj) headers['X-K6P-Project'] = proj;
   const res = await fetch(path, { ...opts, headers });
@@ -56,6 +77,11 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = { raw: text }; }
   if (res.status === 401) {
+    if (authInfo.enabled) {
+      setSession('');
+      showLogin('登录已失效，请重新登录');
+      throw new Error('需要登录');
+    }
     askToken();
     throw new Error('需要访问令牌');
   }
@@ -64,6 +90,51 @@ async function api(path, opts = {}) {
     throw new Error(msg);
   }
   return data;
+}
+
+/* ------------------------------------------------------------------ 登录 */
+
+/* showLogin 画登录框。?login=1 可以直接打开它——浏览器里点不了按钮，
+   截图和排查都得有个能直达的入口。 */
+function showLogin(reason) {
+  const mask = document.getElementById('login');
+  if (!mask) return;
+  mask.hidden = false;
+  mask.innerHTML = `<form class="login-card" id="login-form">
+    <h3>登录 k6p</h3>
+    <div class="muted" style="font-size:12px">身份由服务端签发，不是自己填的名字。${authInfo.strict ? '这个部署开了可见性隔离：登录之后才看得见自己的项目。' : ''}</div>
+    <label>账号</label>
+    <input id="login-actor" autocomplete="username" autofocus>
+    <label>密码</label>
+    <input id="login-pass" type="password" autocomplete="current-password">
+    <div class="login-err" id="login-err">${esc(reason || '')}</div>
+    <div class="row">
+      <button class="btn primary" type="submit">登录</button>
+      <button class="btn" type="button" id="login-cancel">取消</button>
+    </div>
+  </form>`;
+  document.getElementById('login-cancel').onclick = () => { mask.hidden = true; };
+  document.getElementById('login-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const who = document.getElementById('login-actor').value.trim();
+    const pass = document.getElementById('login-pass').value;
+    const err = document.getElementById('login-err');
+    err.textContent = '';
+    try {
+      const res = await fetch('/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actor: who, password: pass }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || res.status + ' ' + res.statusText);
+      setSession(data.token);
+      mask.hidden = true;
+      location.reload();
+    } catch (e) {
+      err.textContent = e.message;
+    }
+  };
 }
 
 /* 令牌输入：只在 401 后弹出，避免每次打开控制台都打扰。 */
@@ -1592,7 +1663,7 @@ async function showMembers(id) {
         <tbody>
           ${list.map(m => `
             <tr>
-              <td class="mono">${esc(m.actor)}${m.actor === (localStorage.getItem('k6p.actor') || '') ? ' <span class="tag pass">我</span>' : ''}</td>
+              <td class="mono">${esc(m.actor)}${m.actor === (session() ? authInfo.actor : (localStorage.getItem('k6p.actor') || '')) ? ' <span class="tag pass">我</span>' : ''}</td>
               <td>${roleTag(m.role)}</td>
               <td class="muted">${m.createdAt ? new Date(m.createdAt).toLocaleString('zh-CN') : ''}</td>
               <td class="row"><button class="btn" data-rm="${esc(m.actor)}">移出</button></td>
@@ -1878,10 +1949,67 @@ async function pollHealth() {
   }
 }
 
+/* 启动时问一次「这个部署要不要登录」。/auth/status 是公开的：
+   控制台在没登录的时候也得知道该显示登录框还是「未署名」。 */
+async function loadAuthStatus() {
+  try {
+    const st = await api('/api/v1/auth/status');
+    authInfo.enabled = !!st.enabled;
+    authInfo.actor = st.actor || '';
+    authInfo.admin = !!st.admin;
+    authInfo.source = st.source || '';
+    authInfo.strict = !!st.strict;
+    authInfo.trustHeader = !!st.trustHeader;
+  } catch (e) { /* 拿不到就按「没开账号体系」处理：不挡住人来用平台 */ }
+}
+
+/* 登录按钮：没登录就是「登录」，登录了就显示是谁，点一下退出。 */
+function bindAuth() {
+  const btn = document.getElementById('auth-btn');
+  if (!btn) return;
+  const paint = () => {
+    if (!authInfo.enabled) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    const me = authInfo.actor && authInfo.actor !== 'anonymous' ? authInfo.actor : '';
+    if (me) {
+      btn.textContent = me + (authInfo.admin ? ' · 管理员' : '');
+      btn.className = 'pill ok';
+      btn.title = authInfo.source === 'session'
+        ? `已登录：${me}。身份由令牌决定，点一下退出登录`
+        : `身份来自请求头（过渡模式）：${me}`;
+      btn.onclick = async () => {
+        if (authInfo.source !== 'session') return toast('这个身份来自请求头，不归登录管');
+        if (!window.confirm(`退出 ${me}？`)) return;
+        try { await api('/api/v1/auth/logout', { method: 'POST' }); } catch (e) { /* 令牌可能已过期 */ }
+        setSession('');
+        location.reload();
+      };
+    } else {
+      btn.textContent = '登录';
+      btn.className = 'pill';
+      btn.title = '登录：登录之后身份由令牌决定，不再认手填的名字';
+      btn.onclick = () => showLogin('');
+    }
+  };
+  paint();
+  if (authInfo.enabled && authInfo.source !== 'session' && !session()) {
+    // 开了账号体系却没登录：直接把登录框摆出来，别让人先撞一堆 401。
+    showLogin('');
+  }
+}
+
 /* 「我是谁」按钮：点一下改名字。没有登录体系，身份是自报的——它只决定账算在谁头上。 */
 function bindActor() {
   const btn = document.getElementById('actor-btn');
   if (!btn) return;
+  if (authInfo.enabled) {
+    // 登录体系开着，手填名字就是个摆设：留着按钮只会让人以为「改个名字就换了身份」。
+    btn.hidden = true;
+    return;
+  }
   const paint = () => {
     const who = actor();
     btn.textContent = who ? who : '未署名';
@@ -1922,8 +2050,11 @@ function bindProject() {
 }
 
 (async function boot() {
+  await loadAuthStatus();
+  bindAuth();
   bindActor();
   bindProject();
+  if (pageParams.get('login')) showLogin('');
   await pollHealth();
   setInterval(pollHealth, 20000);
   const { view, id } = parseHash();

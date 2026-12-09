@@ -1280,3 +1280,135 @@ jobs:
 
           kill "$TPID" || true
           echo "tenant e2e ok"
+      - name: 登录之后，名字不再由自己说
+        run: |
+          # 换成「证明你是谁」而不是「报个名字」：K6P_AUTH=1 之后身份只认会话令牌，
+                    # X-K6P-Actor 默认不再算数（K6P_TRUST_HEADER=1 是迁移开关）。
+                    K6P_AUTH=1 K6P_TENANT_STRICT=1 ./bin/k6p-server -addr :18122 \
+                        -db /tmp/k6p-auth.db -work /tmp/runs-auth -max-shards 2 \
+                        > /tmp/auth-server.log 2>&1 &
+                    APID=$!
+                    for i in $(seq 1 40); do curl -sf http://127.0.0.1:18122/healthz >/dev/null && break; sleep 0.5; done
+
+                    A=http://127.0.0.1:18122
+                    rm -f /tmp/a*.json /tmp/a*.txt
+
+                    # 1) 状态：开了账号体系，但还没人登录
+                    curl -sf "$A/api/v1/auth/status" | jq -e '.enabled == true and .actor == "anonymous"' > /dev/null \
+                      || { echo "::error::启动状态不对：$(curl -s "$A/api/v1/auth/status")"; exit 1; }
+
+                    # 2) 只报名字不算身份：严格模式 + 开了登录，头一律不认
+                    CODE=$(curl -s -o /tmp/a1.json -w '%{http_code}' "$A/api/v1/scenarios" -H 'X-K6P-Actor: alice')
+                    test "$CODE" = "401" || { echo "::error::只报名字应 401，得到 $CODE（$(cat /tmp/a1.json)）"; exit 1; }
+                    grep -q '登录' /tmp/a1.json || { echo "::error::401 应提示先登录（$(cat /tmp/a1.json)）"; exit 1; }
+
+                    # 3) 初始化第一个账号：它就是管理员；第二次必须 409
+                    TOK=$(curl -sf -X POST "$A/api/v1/auth/setup" -H 'Content-Type: application/json' \
+                      -d '{"actor":"alice","password":"alice-pass-1"}' | jq -r '.token')
+                    test -n "$TOK" -a "$TOK" != "null" || { echo "::error::初始化没拿到令牌"; exit 1; }
+                    CODE=$(curl -s -o /tmp/a2.json -w '%{http_code}' -X POST "$A/api/v1/auth/setup" \
+                      -H 'Content-Type: application/json' -d '{"actor":"bob","password":"bob-pass-1"}')
+                    test "$CODE" = "409" || { echo "::error::重复初始化应 409，得到 $CODE"; exit 1; }
+
+                    AUTOH="Authorization: Bearer $TOK"
+                    curl -sf "$A/api/v1/auth/status" -H "$AUTOH" | jq -e '.actor == "alice" and .admin == true and .source == "session"' > /dev/null \
+                      || { echo "::error::令牌没被认成 alice/admin"; exit 1; }
+
+                    # 4) 管理员建 bob，bob 自己登录（密码只在这里出现一次，不会回显）
+                    curl -sf -X POST "$A/api/v1/users" -H "$AUTOH" -H 'Content-Type: application/json' \
+                      -d '{"actor":"bob","password":"bob-pass-1"}' > /dev/null
+                    CODE=$(curl -s -o /tmp/a3.json -w '%{http_code}' -X POST "$A/api/v1/auth/login" \
+                      -H 'Content-Type: application/json' -d '{"actor":"bob","password":"wrong-pass"}')
+                    test "$CODE" = "401" || { echo "::error::错密码应 401，得到 $CODE"; exit 1; }
+                    BTOK=$(curl -sf -X POST "$A/api/v1/auth/login" -H 'Content-Type: application/json' \
+                      -d '{"actor":"bob","password":"bob-pass-1"}' | jq -r '.token')
+                    test -n "$BTOK" -a "$BTOK" != "null" || { echo "::error::bob 登录没拿到令牌"; exit 1; }
+                    BH="Authorization: Bearer $BTOK"
+
+                    # 5) 登录之后 alice 建项目与场景，第一个写者就是项目 owner
+                    curl -sf -X POST "$A/api/v1/projects" -H "$AUTOH" -H 'Content-Type: application/json' \
+                      -d '{"id":"checkout","name":"结算"}' > /dev/null
+                    jq -n '{version:1,name:"结算",target:{baseUrl:"http://127.0.0.1:18122",env:"local"},
+                      load:{model:"constant-vus",vus:1,duration:"2s"},
+                      flow:[{id:"h",method:"GET",path:"/healthz"}]}' > /tmp/aspec.json
+                    SCN=$(jq -n --slurpfile s /tmp/aspec.json '{name:"结算场景",projectId:"checkout",spec:$s[0]}' \
+                      | curl -sf -X POST "$A/api/v1/scenarios" -H "$AUTOH" -H 'Content-Type: application/json' -d @- | jq -r '.ID')
+                    test -n "$SCN" -a "$SCN" != "null" || { echo "::error::alice 建场景失败"; exit 1; }
+
+                    # 6) 身份真的隔离：bob 看得见列表，但一个场景都看不见；点名 alice 的场景是 403
+                    curl -sf "$A/api/v1/scenarios" -H "$BH" | jq -e 'length == 0' > /dev/null \
+                      || { echo "::error::bob 不该看见 alice 的场景"; exit 1; }
+                    CODE=$(curl -s -o /tmp/a4.json -w '%{http_code}' "$A/api/v1/scenarios/$SCN" -H "$BH")
+                    test "$CODE" = "403" || { echo "::error::别人的场景应 403，得到 $CODE（$(cat /tmp/a4.json)）"; exit 1; }
+
+                    # 7) 加成 editor：bob 用**自己的令牌**发起，执行记录必须算在 bob 头上
+                    curl -sf -X POST "$A/api/v1/projects/checkout/members" -H "$AUTOH" \
+                      -H 'Content-Type: application/json' -d '{"actor":"bob","role":"editor"}' > /dev/null
+                    CODE=$(curl -s -o /tmp/a5.json -w '%{http_code}' -X POST "$A/api/v1/runs" -H "$BH" \
+                      -H 'Content-Type: application/json' -d "{\"scenarioId\":\"$SCN\",\"shards\":1}")
+                    test "$CODE" = "201" || { echo "::error::editor 应能发起，得到 $CODE（$(cat /tmp/a5.json)）"; exit 1; }
+                    RUN=$(jq -r '.ID // .id' /tmp/a5.json)
+                    test "$(jq -r '.Actor // .actor' /tmp/a5.json)" = "bob" || { echo "::error::执行的归属应是 bob"; exit 1; }
+                    ST=""
+                    for i in $(seq 1 60); do
+                      ST=$(curl -sf "$A/api/v1/runs/$RUN" -H "$BH" | jq -r '.run.Status // .Status')
+                      [ "$ST" = "completed" ] && break
+                      [ "$ST" = "failed" ] && break
+                      sleep 0.5
+                    done
+                    test "$ST" = "completed" || { echo "::error::bob 起的执行应跑完，得到 $ST"; exit 1; }
+
+                    # 8) 令牌定了身份，body 里写别人的名字也没用
+                    CODE=$(curl -s -o /tmp/a6.json -w '%{http_code}' -X POST "$A/api/v1/runs" -H "$BH" \
+                      -H 'Content-Type: application/json' -d "{\"scenarioId\":\"$SCN\",\"actor\":\"alice\"}")
+                    test "$CODE" = "403" || { echo "::error::冒充别人发起应 403，得到 $CODE（$(cat /tmp/a6.json)）"; exit 1; }
+                    grep -q 'bob' /tmp/a6.json || { echo "::error::403 应点出当前登录的是 bob（$(cat /tmp/a6.json)）"; exit 1; }
+
+                    # 9) 退出登录：令牌立刻作废
+                    test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/v1/auth/logout" -H "$BH")" = "204" \
+                      || { echo "::error::logout 应 204"; exit 1; }
+                    CODE=$(curl -s -o /dev/null -w '%{http_code}' "$A/api/v1/scenarios" -H "$BH")
+                    test "$CODE" = "401" || { echo "::error::退出后旧令牌应 401，得到 $CODE"; exit 1; }
+
+                    # 10) 改密码：旧令牌全失效，旧密码也登不进来
+                    CTOK=$(curl -sf -X POST "$A/api/v1/users" -H "$AUTOH" -H 'Content-Type: application/json' \
+                      -d '{"actor":"carol","password":"carol-pass-1"}' > /dev/null; \
+                      curl -sf -X POST "$A/api/v1/auth/login" -H 'Content-Type: application/json' \
+                      -d '{"actor":"carol","password":"carol-pass-1"}' | jq -r '.token')
+                    test -n "$CTOK" -a "$CTOK" != "null" || { echo "::error::carol 登录失败"; exit 1; }
+                    test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/v1/auth/password" \
+                      -H "Authorization: Bearer $CTOK" -H 'Content-Type: application/json' \
+                      -d '{"oldPassword":"carol-pass-1","newPassword":"carol-pass-2"}')" = "204" \
+                      || { echo "::error::改密码应 204"; exit 1; }
+                    CODE=$(curl -s -o /dev/null -w '%{http_code}' "$A/api/v1/scenarios" -H "Authorization: Bearer $CTOK")
+                    test "$CODE" = "401" || { echo "::error::改密码后旧令牌应 401，得到 $CODE"; exit 1; }
+                    CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/v1/auth/login" \
+                      -H 'Content-Type: application/json' -d '{"actor":"carol","password":"carol-pass-1"}')
+                    test "$CODE" = "401" || { echo "::error::旧密码应登录失败，得到 $CODE"; exit 1; }
+                    test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/v1/auth/login" \
+                      -H 'Content-Type: application/json' -d '{"actor":"carol","password":"carol-pass-2"}')" = "200" \
+                      || { echo "::error::新密码应能登录"; exit 1; }
+
+                    # 11) 删自己不行，删别人会把他的会话一起带走
+                    CODE=$(curl -s -o /tmp/a7.json -w '%{http_code}' -X DELETE "$A/api/v1/users/alice" -H "$AUTOH")
+                    test "$CODE" = "409" || { echo "::error::删自己应 409，得到 $CODE"; exit 1; }
+                    grep -q '不能删掉自己' /tmp/a7.json || { echo "::error::409 应说明原因"; exit 1; }
+                    test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$A/api/v1/users/bob" -H "$AUTOH")" = "204" \
+                      || { echo "::error::删 bob 应 204"; exit 1; }
+                    CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/v1/auth/login" \
+                      -H 'Content-Type: application/json' -d '{"actor":"bob","password":"bob-pass-1"}')
+                    test "$CODE" = "401" || { echo "::error::删号后不该还能登录，得到 $CODE"; exit 1; }
+
+                    # 12) 账号体系关掉的部署照旧：头仍然算数（不回归）
+                    K6P_TENANT_STRICT=1 K6P_TENANT_ADMINS=alice ./bin/k6p-server -addr :18124 \
+                        -db /tmp/k6p-legacy.db -work /tmp/runs-legacy -max-shards 1 \
+                        > /tmp/legacy-server.log 2>&1 &
+                    LPID=$!
+                    for i in $(seq 1 40); do curl -sf http://127.0.0.1:18124/healthz >/dev/null && break; sleep 0.5; done
+                    test "$(curl -s http://127.0.0.1:18124/api/v1/auth/status | jq -r '.enabled')" = "false" || { echo "::error::没开账号体系却被当成开着"; exit 1; }
+                    test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18124/api/v1/scenarios -H 'X-K6P-Actor: alice')" = "200" \
+                      || { echo "::error::关掉账号体系后头应照旧算数"; exit 1; }
+                    kill "$LPID" || true
+
+                    kill "$APID" || true
+                    echo "auth e2e ok"

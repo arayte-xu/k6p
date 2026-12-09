@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arayte-xu/k6p/internal/ai"
@@ -39,6 +40,14 @@ type Server struct {
 	queue QueueOptions
 	// tenant 是可见性隔离的开关与管理员名单，见 tenant.go。
 	tenant TenantOptions
+	// auth 是账号体系的开关与会话时长，见 auth.go。
+	auth AuthOptions
+	// 登录失败节流与 last_seen 限流都只在内存里：重启清零可以接受，
+	// 落到库里反而让「猜密码」变成对数据库的写压力。
+	failMu sync.Mutex
+	fails  map[string]*loginFail
+	seenMu sync.Mutex
+	seenAt map[string]time.Time
 	// launch 让单测换掉「怎么把一条执行跑起来」。队列要验的是调度、
 	// 状态机和顺序，不是 k6 进程；真跑一次要几百毫秒，还会污染测试机的进程表。
 	launch func(*store.Run, int) error
@@ -70,6 +79,9 @@ func New(st *store.Store, orch *engine.Orchestrator, version, k6Version string, 
 		log:       log,
 		queue:     DefaultQueueOptions(),
 		tenant:    TenantFromEnv(),
+		auth:      AuthFromEnv(),
+		fails:     map[string]*loginFail{},
+		seenAt:    map[string]time.Time{},
 	}
 }
 
@@ -137,6 +149,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/audit", s.listAudit)
 	mux.HandleFunc("GET /api/v1/policy", s.getPolicy)
 
+	// 账号与登录：真身份。见 auth.go。
+	mux.HandleFunc("GET /api/v1/auth/status", s.authStatus)
+	mux.HandleFunc("POST /api/v1/auth/setup", s.authSetup)
+	mux.HandleFunc("POST /api/v1/auth/login", s.authLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.authLogout)
+	mux.HandleFunc("POST /api/v1/auth/password", s.authPassword)
+	mux.HandleFunc("GET /api/v1/users", s.listUsers)
+	mux.HandleFunc("POST /api/v1/users", s.createUser)
+	mux.HandleFunc("DELETE /api/v1/users/{actor}", s.deleteUser)
+
 	// AI 能力
 	mux.HandleFunc("GET /api/v1/ai/status", s.aiStatus)
 	mux.HandleFunc("POST /api/v1/ai/spec", s.aiGenerateSpec)
@@ -167,6 +189,11 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
+		// 先认人，再判权：/api 的令牌校验要知道「这个 Bearer 是不是一个有效会话」，
+		// 各 handler 也要从 context 里拿同一个身份，不能各读各的头。
+		id := s.identify(r)
+		r = r.WithContext(context.WithValue(r.Context(), ctxIdentity, &id))
 
 		if !s.authorized(r) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="k6p"`)
@@ -210,7 +237,15 @@ func (s *Server) authorized(r *http.Request) bool {
 			// EventSource 不能自定义 header，SSE 允许走 query 参数。
 			got = r.URL.Query().Get("token")
 		}
-		return equalToken(got, s.apiToken)
+		if equalToken(got, s.apiToken) {
+			return true
+		}
+		// 开了账号体系之后，进来的是「人的令牌」而不是「机器的令牌」：
+		// 已经用会话验过身，就放行；剩下能不能做某事由 tenant 判。
+		if s.auth.Enabled && identityOf(r).Source == "session" {
+			return true
+		}
+		return false
 	default:
 		return true
 	}
@@ -284,7 +319,13 @@ func (s *Server) auditAs(ctx context.Context, actor, ip, action, target, detail 
 }
 
 func actorOf(r *http.Request) string {
-	if v := r.Header.Get("X-K6P-Actor"); v != "" {
+	// 走过中间件的请求：身份就是它解析出的那一份（会话令牌优先于信任头，
+	// 开了账号体系之后头根本不会被读）。这里再读一次头，等于在门旁边留个洞。
+	if resolved(r) {
+		return defaultStr(identityOf(r).Actor, "anonymous")
+	}
+	// 没走中间件的调用（单测、内部直调）：没有解析结果可用，退回旧行为。
+	if v := strings.TrimSpace(r.Header.Get("X-K6P-Actor")); v != "" {
 		return v
 	}
 	return "anonymous"

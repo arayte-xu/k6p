@@ -82,7 +82,9 @@ func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request) {
 		enabled = *req.Enabled
 	}
 	triggeredBy := req.TriggeredBy
-	if triggeredBy == "" && s.tenant.Strict {
+	if triggeredBy == "" && (s.tenant.Strict || s.auth.Enabled) {
+		// 定时规则到点时没有人在场，谁是「那个人」只能记在规则上：
+		// 严格模式下它是判权依据，开了账号体系后它也必须是登录身份，不能自报。
 		triggeredBy = s.tenantOf(r).Actor
 	}
 	sch := &store.Schedule{

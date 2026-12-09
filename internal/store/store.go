@@ -230,6 +230,27 @@ CREATE TABLE IF NOT EXISTS project (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+
+-- user 是「人」本身：密码派生值、是否管理员。actor 这个名字贯穿全库
+-- （执行归属、项目成员、审计），账号名直接复用它，不为身份再造一套命名。
+CREATE TABLE IF NOT EXISTS user (
+    actor         TEXT PRIMARY KEY,
+    pass          TEXT NOT NULL,
+    admin         INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    last_login_at TEXT NOT NULL DEFAULT ''
+);
+
+-- session 只存令牌的 SHA-256：库被拖走，里面的字符串也不能直接拿去登录。
+CREATE TABLE IF NOT EXISTS session (
+    token_hash   TEXT PRIMARY KEY,
+    actor        TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_session_actor ON session(actor);
+CREATE INDEX IF NOT EXISTS idx_session_expires ON session(expires_at);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

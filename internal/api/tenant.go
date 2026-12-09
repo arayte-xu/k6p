@@ -41,7 +41,9 @@ func TenantFromEnv() TenantOptions {
 	}
 	// 严格模式却没有管理员：第一个「谁都能管」的地方就是死锁本身
 	// （项目没人，谁都没资格加第一个成员）。这种情况直接退回宽松，并在启动日志里说明。
-	if opt.Strict && len(opt.Admins) == 0 {
+	// 但开了账号体系之后不存在这个死锁：第一个建账号的人就是管理员，
+	// 所以这条回退只在没有账号体系时生效——否则「开了登录却没隔离」会静默发生。
+	if opt.Strict && len(opt.Admins) == 0 && !envBool("K6P_AUTH") {
 		opt.Strict = false
 	}
 	return opt
@@ -57,18 +59,20 @@ func envBool(name string) bool {
 
 // tenantOf 解析这次请求的身份。
 func (s *Server) tenantOf(r *http.Request) tenant {
-	actor := strings.TrimSpace(r.Header.Get("X-K6P-Actor"))
-	if actor == "" {
-		actor = "anonymous"
-	}
-	return tenant{Actor: actor, Strict: s.tenant.Strict, Admin: s.tenant.Admins[actor]}
+	actor := actorOf(r)
+	id := identityOf(r)
+	return tenant{Actor: actor, Strict: s.tenant.Strict, Admin: id.Admin || s.tenant.Admins[actor]}
 }
 
-// identity 在严格模式下要求「知道自己是谁」：没有 X-K6P-Actor 就没有可见性可言。
+// identity 在严格模式下要求「知道自己是谁」：没有身份就没有可见性可言。
 func (s *Server) identity(w http.ResponseWriter, r *http.Request) (tenant, bool) {
 	t := s.tenantOf(r)
 	if t.Strict && t.Actor == "anonymous" {
-		writeErr(w, http.StatusUnauthorized, "严格模式需要 X-K6P-Actor：没有身份就没有可见性")
+		if s.auth.Enabled {
+			writeErr(w, http.StatusUnauthorized, "严格模式需要先登录：没有身份就没有可见性（POST /api/v1/auth/login）")
+		} else {
+			writeErr(w, http.StatusUnauthorized, "严格模式需要 X-K6P-Actor：没有身份就没有可见性")
+		}
 		return t, false
 	}
 	return t, true
@@ -101,6 +105,13 @@ func canAdmin(role string) bool { return role == store.RoleOwner }
 // 调度器只打一条 Warn——它没有人可以回话）。
 func (s *Server) allowProject(ctx context.Context, actor, project, need string) (string, bool) {
 	t := tenant{Actor: actor, Strict: s.tenant.Strict, Admin: s.tenant.Admins[actor]}
+	if !t.Admin && s.auth.Enabled {
+		// 调度器与队列手里只有名字，没有请求：管理员的判定得回库看一眼，
+		// 否则「账号里是管理员、名单里没有」的人在定时任务这条路上会突然降级。
+		if u, err := s.store.GetUser(ctx, actor); err == nil && u.Admin {
+			t.Admin = true
+		}
+	}
 	if !t.Strict {
 		return store.RoleOwner, true
 	}

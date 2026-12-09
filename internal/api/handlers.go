@@ -430,11 +430,11 @@ type startRunRequest struct {
 
 // resolveActor 决定这次发起算在谁头上。
 //
-// 优先 X-K6P-Actor（控制台与 CLI 都会带）；没带时退回 triggeredBy——老调用方习惯把
-// 发起人写在 triggeredBy 里（CLI 的 -requester 就是这么传的），直接按 "anonymous" 处理
-// 会让「自己批自己」这类检查在升级后静默失效。
+// 优先用中间件解析出的身份（登录令牌 → 信任头）；没有时退回 triggeredBy——老调用方
+// 习惯把发起人写在 triggeredBy 里（CLI 的 -requester 就是这么传的），直接按
+// "anonymous" 处理会让「自己批自己」这类检查在升级后静默失效。
 func resolveActor(r *http.Request, triggeredBy string) string {
-	if v := strings.TrimSpace(r.Header.Get("X-K6P-Actor")); v != "" {
+	if v := strings.TrimSpace(actorOf(r)); v != "" && v != "anonymous" {
 		return v
 	}
 	v := strings.TrimSpace(triggeredBy)
@@ -461,7 +461,16 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "scenarioId is required")
 		return
 	}
-	if req.Actor == "" {
+	if id := identityOf(r); id.Source == "session" {
+		// 登录之后，「谁发起的」由令牌决定，不由 body 决定：
+		// 允许 body 里写别人的名字，按人配额和归属就又回到自报了。
+		if req.Actor != "" && req.Actor != id.Actor {
+			writeErr(w, http.StatusForbidden,
+				"actor 只能是当前登录的 "+id.Actor+"：想算在别人头上，让对方自己登录发起")
+			return
+		}
+		req.Actor = id.Actor
+	} else if req.Actor == "" {
 		req.Actor = resolveActor(r, req.TriggeredBy)
 	}
 

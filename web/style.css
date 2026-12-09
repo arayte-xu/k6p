@@ -173,3 +173,27 @@ canvas { width: 100%; height: 180px; display: block; }
   z-index: 100;
 }
 .toast.error { border-left-color: var(--bad); }
+.login-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(8,11,16,.72);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 120px;
+  z-index: 90;
+}
+.login-card {
+  width: 360px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 22px;
+  box-shadow: 0 18px 48px rgba(0,0,0,.5);
+}
+.login-card h3 { margin: 0 0 6px; font-size: 16px; }
+.login-card label { display: block; font-size: 12px; color: var(--muted); margin: 14px 0 4px; }
+.login-card input { width: 100%; box-sizing: border-box; }
+.login-card .row { display: flex; gap: 8px; margin-top: 16px; }
+.login-card .row .btn { flex: 1; }
+.login-err { color: var(--bad); font-size: 12px; margin-top: 10px; min-height: 16px; }

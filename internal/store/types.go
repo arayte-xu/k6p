@@ -128,6 +128,8 @@ const (
 	InsightClientBottle  = "client_bottleneck"
 	InsightDropped       = "dropped_iterations"
 	InsightConfig        = "config"
+	// InsightAbort 是自动熔断留下的记录：为什么中途停了，比停在哪个请求上更有价值。
+	InsightAbort = "auto_abort"
 )
 
 // Audit 是一条审计记录。

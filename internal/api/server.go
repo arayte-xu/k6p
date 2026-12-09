@@ -80,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/runs/{id}/stop", s.stopRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/report", s.getReport)
 	mux.HandleFunc("GET /api/v1/runs/{id}/observe", s.observeSeries)
+	mux.HandleFunc("GET /api/v1/runs/{id}/timeline", s.runTimeline)
 	mux.HandleFunc("GET /api/v1/runs/{id}/compare", s.compareRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/export", s.exportReport)
 	mux.HandleFunc("GET /api/v1/runs/{id}/stream", s.stream)

@@ -93,6 +93,16 @@ func Markdown(r *Report, cmp *Comparison) string {
 		b.WriteString("\n")
 	}
 
+	// soak：只有长测才有，短测写出来反而误导。
+	if sk := r.Soak; sk != nil && sk.Enabled {
+		b.WriteString("### 长稳稳定性\n\n")
+		fmt.Fprintf(&b, "%s\n\n", sk.Summary)
+		b.WriteString("| 采样点 | 覆盖时长 | 前半段 p95 | 后半段 p95 | 漂移 | 斜率 | 变异系数 |\n|---|---|---|---|---|---|---|\n")
+		fmt.Fprintf(&b, "| %d | %.1f min | %.1f ms | %.1f ms | %+.0f%% | %+.2f ms/min | %.2f |\n\n",
+			sk.Points, sk.WindowMin, sk.FirstHalfP95, sk.SecondHalfP95,
+			sk.DriftPct*100, sk.SlopeMsPerMin, sk.CV)
+	}
+
 	// 服务端观测：有数据才写，没采到就不占篇幅。
 	if o := r.Observe; o != nil && o.Enabled {
 		b.WriteString("### 被测系统观测\n\n")

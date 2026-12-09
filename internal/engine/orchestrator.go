@@ -32,9 +32,7 @@ type Orchestrator struct {
 	mu     sync.Mutex
 	active map[string]*activeRun
 	agents []AgentTarget
-	// observe 记录哪些执行开启了服务端观测（有 observe 配置）。
-	observe map[string]bool
-	logger  *slog.Logger
+	logger *slog.Logger
 
 	// onFinish 在每次执行进入终态后回调，用来做通知一类的副作用。
 	// 放在这里是因为只有编排器知道"这一轮真的结束了"，包括失败与超时。
@@ -221,11 +219,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 
 	// 0. 有 observe 配置就同时开一路服务端采样。与压测并行，失败不影响压测。
 	if col := observe.New(run.ID, run.Spec.Observe, o.store, o.logger); col != nil {
-		o.setObserving(run.ID, true)
-		go func() {
-			defer o.setObserving(run.ID, false)
-			col.Run(ctx)
-		}()
+		go col.Run(ctx)
 		o.log().Info("observe: sampling started", "run", run.ID, "interval", col.Interval().String(), "queries", len(run.Spec.Observe.Queries))
 	}
 
@@ -338,10 +332,10 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	}
 
 	// 7. 盯盘。
-	results := o.watch(ctx, run, handles, shards)
+	results, abortReason := o.watch(ctx, run, handles, shards)
 
 	// 8. 收尾聚合。
-	o.collect(ctx, run, shards, results, startFails)
+	o.collect(ctx, run, shards, results, startFails, abortReason)
 }
 
 func (o *Orchestrator) waitAllReady(ctx context.Context, handles []ShardHandle) bool {
@@ -397,12 +391,9 @@ func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []ShardHandl
 
 // recordClientSample 把实时快照写进时间线。
 //
-// 只在开始观测（有 Prometheus 配置）时写：没有服务端指标时，客户端曲线看 SSE 就够，
-// 没必要为每次执行都往 SQLite 里塞几千行。
+// 常开：一次 30 分钟的执行也才 900 个点 × 4 条序列，SQLite 毫无压力，
+// 但换来的是 soak 判据（后段比前段慢多少）和「没有 Prometheus 时也有客户端基线」。
 func (o *Orchestrator) recordClientSample(ctx context.Context, runID string, snap *liveSnapshot) {
-	if !o.observing(runID) {
-		return
-	}
 	ts := snap.At.UnixMilli()
 	pts := []store.Sample{
 		{RunID: runID, Series: store.SeriesClientRPS, TsMs: ts, Value: snap.RPS, Unit: "req/s"},
@@ -415,27 +406,6 @@ func (o *Orchestrator) recordClientSample(ctx context.Context, runID string, sna
 	}
 }
 
-// observeRuns 记录哪些执行开了观测。用 map 而不是往 run 上塞字段，
-// 是因为 watch 与 collect 之间只传了 ID。
-func (o *Orchestrator) setObserving(runID string, on bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.observe == nil {
-		o.observe = map[string]bool{}
-	}
-	if on {
-		o.observe[runID] = true
-	} else {
-		delete(o.observe, runID)
-	}
-}
-
-func (o *Orchestrator) observing(runID string) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.observe[runID]
-}
-
 func (o *Orchestrator) log() *slog.Logger {
 	if o.logger != nil {
 		return o.logger
@@ -444,7 +414,9 @@ func (o *Orchestrator) log() *slog.Logger {
 }
 
 // watch 每 2 秒抓一次实时指标，跑规则判定，直到全部分片退出。
-func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []ShardHandle, shards []store.Shard) []*Result {
+//
+// 第二个返回值是熔断原因：非空表示这次执行是被平台主动停掉的。
+func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []ShardHandle, shards []store.Shard) ([]*Result, string) {
 	results := make([]*Result, len(handles))
 	var wg sync.WaitGroup
 	for i, h := range handles {
@@ -467,10 +439,17 @@ func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []Shar
 	seen := map[string]bool{}
 	highErrorTicks := 0
 
+	// 熔断看的是最近一个窗口，不是累计值。累计错误率一旦抬起来就再也降不下去，
+	// 用它熔断会让一次已经恢复的执行被一路判死。
+	var prevReq int64
+	var prevFailed float64
+	abortHits := 0
+	abortReason := ""
+
 	for {
 		select {
 		case <-allDone:
-			return results
+			return results, abortReason
 
 		case <-ctx.Done():
 			for _, h := range handles {
@@ -480,7 +459,7 @@ func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []Shar
 			case <-allDone:
 			case <-time.After(15 * time.Second):
 			}
-			return results
+			return results, abortReason
 
 		case <-ticker.C:
 			snap := o.snapshotAll(ctx, handles)
@@ -522,6 +501,44 @@ func (o *Orchestrator) watch(ctx context.Context, run *store.Run, handles []Shar
 			}
 			if snap.P95 > 0 {
 				prevP95 = snap.P95
+			}
+
+			// 规则四：自动熔断。窗口内的真实错误率与 p95 任一越线且连续命中，
+			// 主动 graceful stop，别拿生产服务做破坏性试验。
+			if run.Spec.AbortActive() && abortReason == "" {
+				failed := snap.ErrorRate * float64(snap.Requests)
+				dReq := snap.Requests - prevReq
+				dFailed := failed - prevFailed
+				prevReq, prevFailed = snap.Requests, failed
+
+				cfg := run.Spec.Abort
+				hit := ""
+				if dReq >= cfg.MinRequests {
+					winRate := 0.0
+					if dReq > 0 {
+						winRate = dFailed / float64(dReq)
+					}
+					if cfg.ErrorRate > 0 && winRate >= cfg.ErrorRate {
+						hit = fmt.Sprintf("窗口错误率 %.2f%% ≥ %.2f%%", winRate*100, cfg.ErrorRate*100)
+					}
+					if cfg.P95 > 0 && snap.P95 >= cfg.P95 {
+						hit = fmt.Sprintf("p95 %.0fms ≥ %.0fms", snap.P95, cfg.P95)
+					}
+				}
+				if hit == "" {
+					abortHits = 0
+				} else {
+					abortHits++
+				}
+				if abortHits >= cfg.Consecutive {
+					abortReason = fmt.Sprintf("自动熔断：连续 %d 个采样窗口命中（%s）", abortHits, hit)
+					o.insight(ctx, run.ID, store.InsightAbort, "error", "自动熔断，主动停止施压",
+						fmt.Sprintf("%s；停止时 %d VUs、%.0f req/s", abortReason, snap.VUs, snap.RPS), 0)
+					o.publish(run.ID, EventInsight, map[string]any{"type": store.InsightAbort, "reason": abortReason})
+					for _, h := range handles {
+						h.Stop(true)
+					}
+				}
 			}
 		}
 	}
@@ -567,7 +584,7 @@ func (o *Orchestrator) snapshotAll(ctx context.Context, handles []ShardHandle) *
 	return agg
 }
 
-func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []store.Shard, results []*Result, startFails int) {
+func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []store.Shard, results []*Result, startFails int, abortReason string) {
 	summaries := make([]*metrics.Summary, 0, len(results))
 	missing := make([]string, 0)
 	okCount := 0
@@ -634,6 +651,20 @@ func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []sto
 	}
 
 	if len(summaries) == 0 {
+		// 熔断时 k6 可能来不及写 summary：这是主动停的结果，不该报成执行失败。
+		if abortReason != "" {
+			msg := abortReason + "；分片未产出摘要，指标不完整"
+			_ = o.store.SetRunStatus(ctx, run.ID, store.RunAborted, msg)
+			o.publish(run.ID, EventDone, map[string]any{
+				"status":     string(store.RunAborted),
+				"conclusion": conclusion,
+				"error":      msg,
+				"aggregate":  agg,
+				"thresholds": thResults,
+			})
+			o.fireFinish(ctx, run.ID)
+			return
+		}
 		o.finishWithError(ctx, run, "no shard produced a summary")
 		return
 	}
@@ -642,6 +673,15 @@ func (o *Orchestrator) collect(ctx context.Context, run *store.Run, shards []sto
 	errMsg := ""
 	if len(missing) > 0 {
 		errMsg = fmt.Sprintf("%d/%d shards missing summary", len(missing), len(shards))
+	}
+	// 熔断是终态，别把原因埋在 missing 里：报告和列表都要一眼看到为什么停。
+	if abortReason != "" {
+		status = store.RunAborted
+		if errMsg != "" {
+			errMsg = abortReason + "；" + errMsg
+		} else {
+			errMsg = abortReason
+		}
 	}
 	_ = o.store.SetRunStatus(ctx, run.ID, status, errMsg)
 	o.publish(run.ID, EventDone, map[string]any{

@@ -50,6 +50,8 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | Webhook 通知 | ✅ | 执行结束推飞书 / 钉钉 / 企业微信 / 自定义 JSON |
 | 服务端观测 | ✅ | 压测期间按间隔拉 Prometheus，结果随 run 落库，与客户端 p95 做相关性归因 |
 | 目标地址守卫 | ✅ | 元数据地址 / 链路本地 / 非 local 回环，建场景与发起两处都拦 |
+| 自动熔断 | ✅ | 窗口错误率 / p95 连续越线主动停，原因写进洞察与报告，不拿生产做破坏性试验 |
+| 长稳（soak）判据 | ✅ | 客户端 p95 时间线算漂移、斜率、变异系数，判 stable / degrading / noisy |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -199,6 +201,47 @@ curl -s localhost:8080/api/v1/runs/<id>/observe | jq '.summary, .correlations'
 Markdown 导出也带这一段。最高 |r| 都不到 0.5 时，报告会直接写「瓶颈可能不在被测服务内部」——
 比留一片空白有用。
 
+## 自动熔断与长稳判据
+
+压测最怕的不是「跑出坏结果」，是「坏结果跑了一小时才发现」。场景里写 `abort`，
+平台在执行中按窗口判断，越线连续命中就主动停：
+
+```json
+{
+  "abort": {
+    "errorRate": 0.3,
+    "p95": 800,
+    "consecutive": 3,
+    "minRequests": 100
+  }
+}
+```
+
+几条约定：
+
+- 看的是**窗口差分**（本窗口失败数 / 本窗口请求数），不是累计错误率。累计值一旦抬起来就再也降不下去，用它熔断会让一次已经恢复的执行被一路判死。
+- `consecutive` 控制抗毛刺：连续 3 个窗口越线才停，单点抖动不打断执行。`minRequests` 防止低流量窗口误判。
+- 停止走 k6 自己的控制接口（`PATCH /v1/status` 的 `stopped` 属性），让 k6 把手上的迭代收尾并把 summary 写完；30 秒内没退才强杀。这一点很关键——早期用进程信号在 Windows 上等于直接 Kill，summary 会整片丢失。
+- 熔断是终态 `aborted`，不是 `failed`。原因写在执行详情、报告结论、`auto_abort` 洞察和 webhook 里，报告页顶部会提示「指标只覆盖停止前的部分」。
+
+长稳（soak）判据复用同一条客户端 p95 时间线（采样常开，2 秒一个点），只回答一个问题：
+**跑得久，有没有变差。**
+
+| 量 | 算法 | 门槛 |
+|---|---|---|
+| 漂移 | 后半段与前半段 p95 中位数之比 | ≥ 20% 判 `degrading` |
+| 斜率 | p95 对时间的最小二乘回归 | ≥ 1.0 ms/min 判 `degrading` |
+| 变异系数 | 标准差 / 均值 | ≥ 0.5 判 `noisy`（抖动大到趋势不可信） |
+
+少于 60 个采样点或短于 5 分钟不给结论——短测谈稳定性没有意义。
+实测（300 点 / 10 分钟，p95 从 20ms 线性爬到 45ms）：
+
+```bash
+curl -s localhost:8080/api/v1/runs/<id>/report | jq '.soak'
+# { "points": 300, "windowMin": 10, "firstHalfP95": 26.3, "secondHalfP95": 38.73,
+#   "driftPct": 0.47, "slopeMsPerMin": 2.51, "cv": 0.22, "verdict": "degrading" }
+```
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -229,6 +272,7 @@ GET    /api/v1/runs/{id}            执行详情（含分片）
 POST   /api/v1/runs/{id}/stop
 GET    /api/v1/runs/{id}/report     结论报告（含观测段）
 GET    /api/v1/runs/{id}/observe    只取服务端时间线与相关性
+GET    /api/v1/runs/{id}/timeline   客户端采样回放（RPS / p95）
 GET    /api/v1/runs/{id}/compare    与上一次执行的对比
 GET    /api/v1/runs/{id}/export     导出 Markdown（?format=json 回原始报告）
 GET    /api/v1/runs/{id}/stream     SSE 实时流（token 未配置时无需参数）
@@ -244,7 +288,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## 文档
 
-- [设计方案（完整，20 章）](docs/k6-platform-design.md)
+- [设计方案（完整，21 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
@@ -254,7 +298,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - **P2** 端到端归因、变点检测与拐点标注（观测接入已落地，见上文）
 - **P3** Spec 模式的 mock 干跑、场景模板库
-- **P4** soak 判据、自动熔断
+- ~~**P4** soak 判据、自动熔断~~ 已完成（见上文「自动熔断与长稳判据」）
 
 ## 贡献
 

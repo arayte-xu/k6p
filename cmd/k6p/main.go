@@ -250,6 +250,7 @@ func cmdRun(args []string) int {
 	// CLI 也能看服务端观测：有 observe 配置时采样已在跑，这里只是读回来。
 	if samples, err := st.ListSamples(ctx, run.ID); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 	}
 
 	if *asJSON {

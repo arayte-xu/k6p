@@ -13,6 +13,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
+	"sort"
 )
 
 // ---------------------------------------------------------------- basic
@@ -400,6 +401,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	// 服务端观测段：没采到就是 nil，报告里不会出现空壳。
 	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 	}
 	writeJSON(w, http.StatusOK, rep)
 }
@@ -423,6 +425,53 @@ func (s *Server) observeSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// runTimeline 回放一次执行的客户端时间线。
+//
+// 采样是常开的，所以历史执行也能画出 RPS / p95 曲线；没有这个接口，
+// 打开一条已结束的执行只会看到一张空白画布。
+func (s *Server) runTimeline(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	samples, err := s.store.ListSamples(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	type point struct {
+		T   int64   `json:"t"`
+		RPS float64 `json:"rps"`
+		P95 float64 `json:"p95"`
+	}
+	// 同一次采样落多行，按时间戳合并成一个点给前端直接画。
+	idx := map[int64]*point{}
+	order := make([]int64, 0, len(samples))
+	for _, sm := range samples {
+		switch sm.Series {
+		case store.SeriesClientRPS, store.SeriesClientP95:
+		default:
+			continue
+		}
+		p, ok := idx[sm.TsMs]
+		if !ok {
+			p = &point{T: sm.TsMs}
+			idx[sm.TsMs] = p
+			order = append(order, sm.TsMs)
+		}
+		if sm.Series == store.SeriesClientRPS {
+			p.RPS = sm.Value
+		} else {
+			p.P95 = sm.Value
+		}
+	}
+	sort.Slice(order, func(i, j int) bool { return order[i] < order[j] })
+
+	pts := make([]point, 0, len(order))
+	for _, ts := range order {
+		pts = append(pts, *idx[ts])
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"points": pts})
 }
 
 // compareRun 把本次执行和同场景上一次已完成的执行放在一起看。
@@ -477,6 +526,7 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	rep := report.Build(run, shards, insights)
 	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
+		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
 	}
 
 	if r.URL.Query().Get("format") == "json" {

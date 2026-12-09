@@ -305,7 +305,12 @@ func parseSnapshot(body []byte) (*Snapshot, error) {
 	return snap, nil
 }
 
-// Stop 停止分片。graceful 优先让 k6 把 summary 吐完，超时再强杀。
+// Stop 停止分片。graceful 走 k6 自己的控制接口，让它把手上的迭代收尾并把 summary 写完；
+// 超时或接口不可达才强杀。
+//
+// 早前这里用的是 Process.Signal(os.Interrupt)，在 Windows 上必然失败（等于直接 Kill），
+// 熔断/取消时 summary 会整片丢失，报告只剩空壳。PATCH /v1/status 的 stopped 属性是 k6 官方
+// 的跨平台停止姿势，语义等价于「跑完当前迭代再退出」。
 func (h *Handle) Stop(graceful bool) {
 	h.mu.Lock()
 	if h.stopped {
@@ -316,16 +321,41 @@ func (h *Handle) Stop(graceful bool) {
 	h.mu.Unlock()
 
 	if graceful {
-		// Windows 不支持向控制台进程发 SIGINT，直接落到 Kill 分支。
-		if err := h.cmd.Process.Signal(os.Interrupt); err == nil {
-			select {
-			case <-h.exited:
-				return
-			case <-time.After(10 * time.Second):
-			}
+		if h.gracefulStop() {
+			return
 		}
 	}
 	_ = h.cmd.Process.Kill()
+}
+
+// gracefulStop 请求 k6 自行收尾，返回是否在超时前正常退出。
+func (h *Handle) gracefulStop() bool {
+	body := strings.NewReader(`{"data":{"type":"status","id":"default","attributes":{"stopped":true}}}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, h.baseURL()+"/v1/status", body)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return false
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return false
+	}
+
+	// 收尾要给 k6 时间跑完 handleSummary 并把 json 落盘，30 秒对单分片足够。
+	select {
+	case <-h.exited:
+		return true
+	case <-time.After(30 * time.Second):
+		return false
+	}
 }
 
 // Wait 等进程结束并收集摘要。

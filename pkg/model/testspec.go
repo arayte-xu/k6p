@@ -31,9 +31,28 @@ type Spec struct {
 	// Observe 是被测系统侧的 Prometheus 采样配置，留空则不采集。
 	Observe *Observe `json:"observe,omitempty"`
 
+	// Abort 是自动熔断条件，留空则只在执行结束后判定，中途不停。
+	Abort *Abort `json:"abort,omitempty"`
+
 	// AllowProdTest 是「允许压生产」的显式声明。默认 false。
 	// 平台侧的准入策略会拿它和 K6P_PROD_HOSTS 一起判断，两者都在才放行。
 	AllowProdTest bool `json:"allowProdTest,omitempty"`
+}
+
+// Abort 是自动熔断条件。
+//
+// 压到一半发现错误率 40% 还在继续打，等于用生产服务做破坏性试验。
+// 熔断看的是「最近一个采样窗口」而不是累计值：累计比率一旦抬高就再也降不下来，
+// 会让一次已经恢复的执行被一路判死。
+type Abort struct {
+	// ErrorRate 是窗口错误率上限（0~1），0 表示不按错误率熔断。
+	ErrorRate float64 `json:"errorRate,omitempty"`
+	// P95 是 p95 延迟上限（毫秒），0 表示不按延迟熔断。
+	P95 float64 `json:"p95,omitempty"`
+	// Consecutive 是连续命中多少个窗口才停，默认 3。单点毛刺不该打断一次执行。
+	Consecutive int `json:"consecutive,omitempty"`
+	// MinRequests 是窗口内最少请求数，低于它不判定（起步阶段样本太少）。
+	MinRequests int64 `json:"minRequests,omitempty"`
 }
 
 // Target 是被测服务入口。baseUrl 必须通过环境变量注入，禁止硬编码域名。
@@ -198,6 +217,19 @@ func (s *Spec) Normalize() {
 	if s.Signer != nil && s.Signer.Algo == "" {
 		s.Signer.Algo = "hmac-sha256"
 	}
+	if s.Abort != nil {
+		if s.Abort.Consecutive <= 0 {
+			s.Abort.Consecutive = 3
+		}
+		if s.Abort.MinRequests <= 0 {
+			s.Abort.MinRequests = 100
+		}
+	}
+}
+
+// AbortActive 判断是否配了可用的熔断条件。
+func (s *Spec) AbortActive() bool {
+	return s.Abort != nil && (s.Abort.ErrorRate > 0 || s.Abort.P95 > 0)
 }
 
 // TotalDuration 返回负载模型的名义总时长，用于配额校验与 soak 判据。

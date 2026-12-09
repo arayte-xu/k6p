@@ -93,7 +93,7 @@ function statusTag(s) {
   const map = {
     pass: 'pass', fail: 'fail', doubtful: 'doubtful',
     completed: 'pass', running: '', queued: '', pending: '',
-    failed: 'fail', aborted: 'fail', sync_failed: 'fail',
+    failed: 'fail', aborted: 'doubtful', sync_failed: 'fail',
   };
   return `<span class="tag ${map[s] || ''}">${esc(s || '-')}</span>`;
 }
@@ -522,7 +522,7 @@ async function renderRunDetail(id) {
     </div>
 
     <div class="card" style="margin-bottom:16px">
-      <h3>实时曲线</h3>
+      <h3 id="chart-title">实时曲线</h3>
       <canvas id="chart" width="1200" height="180"></canvas>
       <div class="muted" style="font-size:12px;margin-top:6px">蓝线 RPS，红虚线 p95(ms)</div>
     </div>
@@ -559,10 +559,23 @@ async function renderRunDetail(id) {
 
   // 终态直接出报告，否则连 SSE 看实时
   if (['completed', 'failed', 'aborted', 'sync_failed', 'orphaned'].includes(data.run.Status)) {
+    loadTimeline(data.run.ID);
     loadReport(data.run.ID);
   } else {
     connectStream(data.run.ID);
   }
+}
+
+// loadTimeline 把已结束执行的采样时间线画到「实时曲线」上。
+// 采样是常开的，历史执行本来就有完整曲线，只是之前没去拉。
+async function loadTimeline(runId) {
+  try {
+    const d = await api('/api/v1/runs/' + encodeURIComponent(runId) + '/timeline');
+    state.series = (d.points || []).map(p => ({ rps: p.rps || 0, p95: p.p95 || 0 }));
+    const title = document.getElementById('chart-title');
+    if (title && state.series.length >= 2) title.textContent = '压力曲线（采样回放）';
+    drawChart();
+  } catch (e) { /* 没有采样点时留空画布，不影响报告 */ }
 }
 
 function renderShards(shards) {
@@ -699,9 +712,24 @@ async function loadReport(runId) {
       api('/api/v1/runs/' + encodeURIComponent(runId) + '/compare').catch(() => null),
     ]);
     renderReport(box, rep, cmp);
+    // 终态执行的实时卡片没有 SSE 喂数据，用聚合值回填，避免满屏「-」。
+    fillLiveKPI(rep.aggregate || {});
   } catch (e) {
     box.innerHTML = `<div class="card">报告生成失败：${esc(e.message)}</div>`;
   }
+}
+
+// fillLiveKPI 只在 KPI 还空着时填，正在跑的实时数据优先。
+function fillLiveKPI(agg) {
+  const set = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && el.textContent.trim() === '-') el.textContent = v;
+  };
+  set('kpi-rps', fmt(agg.rps, 1));
+  set('kpi-p95', fmtMs(agg.overall?.p95));
+  set('kpi-err', ((agg.errorRate || 0) * 100).toFixed(2) + '%');
+  const ld = state.current?.Spec?.load;
+  if (ld && ld.vus) set('kpi-vus', fmt(ld.vus));
 }
 
 function renderCompare(cmp) {
@@ -772,6 +800,30 @@ function renderObserve(ob) {
     </div>`;
 }
 
+function renderSoak(sk) {
+  if (!sk || !sk.enabled) return '';
+  const cls = { stable: 'pass', degrading: 'fail', noisy: 'doubtful' }[sk.verdict] || '';
+  const label = { stable: '稳定', degrading: '疑似劣化', noisy: '抖动过大' }[sk.verdict] || sk.verdict;
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">长稳稳定性 <span class="tag ${cls}">${esc(label)}</span></h3>
+        <span class="muted" style="font-size:12px">${sk.points} 个采样点 · ${sk.windowMin} 分钟</span>
+      </div>
+      <div style="margin-bottom:10px">${esc(sk.summary || '')}</div>
+      <table>
+        <thead><tr><th>前半段 p95</th><th>后半段 p95</th><th>漂移</th><th>斜率</th><th>变异系数</th></tr></thead>
+        <tbody><tr>
+          <td class="num">${fmt(sk.firstHalfP95, 1)} ms</td>
+          <td class="num">${fmt(sk.secondHalfP95, 1)} ms</td>
+          <td class="num">${sk.driftPct >= 0 ? '+' : ''}${(sk.driftPct * 100).toFixed(0)}%</td>
+          <td class="num">${sk.slopeMsPerMin >= 0 ? '+' : ''}${sk.slopeMsPerMin.toFixed(2)} ms/min</td>
+          <td class="num">${sk.cv.toFixed(2)}</td>
+        </tr></tbody>
+      </table>
+    </div>`;
+}
+
 function drawObserveChart(ob) {
   const canvas = document.getElementById('obs-chart');
   if (!canvas || !ob || !ob.enabled) return;
@@ -833,6 +885,9 @@ function renderReport(box, rep, cmp) {
             <span class="tag ${concl}">${conclusionText(concl)}</span>
             ${esc(rep.headline || '')}
           </div>
+          ${rep.status === 'aborted' ? `<div class="muted" style="margin-top:6px;font-size:13px">
+            ⚠ 本次执行被平台自动熔断，指标只覆盖停止前的部分。${esc((rep.insights || []).find(i => i.Type === 'auto_abort')?.Detail || '')}
+          </div>` : ''}
         </div>
         <div class="muted" style="font-size:12px;text-align:right">
           ${fmt(agg.shardsOk)}/${fmt(agg.shards)} 分片有数据 ·
@@ -854,6 +909,7 @@ function renderReport(box, rep, cmp) {
     ${cmp && cmp.baseRunId ? renderCompare(cmp) : ''}
 
     ${renderObserve(rep.observe)}
+    ${renderSoak(rep.soak)}
 
     <div class="grid cols-2">
       <div class="card">

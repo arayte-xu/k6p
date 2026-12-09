@@ -38,8 +38,10 @@ type Report struct {
 	Shards     []store.Shard             `json:"shards"`
 	Insights   []store.Insight           `json:"insights"`
 	// Observe 是被测系统侧的观测段，没配置或没采到数据时为 nil。
-	Observe     *ObserveReport `json:"observe,omitempty"`
-	GeneratedAt time.Time      `json:"generatedAt"`
+	Observe *ObserveReport `json:"observe,omitempty"`
+	// Soak 只在执行足够长（≥5 分钟且有足够采样点）时出现。
+	Soak        *SoakReport `json:"soak,omitempty"`
+	GeneratedAt time.Time   `json:"generatedAt"`
 }
 
 // Build 汇总分片摘要并复算阈值。

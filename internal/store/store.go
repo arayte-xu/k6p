@@ -174,6 +174,21 @@ CREATE TABLE IF NOT EXISTS run_sample (
     PRIMARY KEY (run_id, series, ts_ms)
 );
 CREATE INDEX IF NOT EXISTS idx_sample_run ON run_sample(run_id, ts_ms);
+-- 定时执行：一条场景 + 一个 cron 表达式。next_run_at 由控制面算好写进来，
+-- 调度循环只做「谁过期了」这一件事，不需要在每次心跳里重新解析表达式。
+CREATE TABLE IF NOT EXISTS schedule (
+    id            TEXT PRIMARY KEY,
+    scenario_id   TEXT NOT NULL,
+    cron          TEXT NOT NULL,
+    shards        INTEGER NOT NULL DEFAULT 2,
+    base_url      TEXT NOT NULL DEFAULT '',
+    triggered_by  TEXT NOT NULL DEFAULT 'schedule',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    last_run_at   TEXT NOT NULL DEFAULT '',
+    next_run_at   TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_next ON schedule(enabled, next_run_at);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -34,6 +34,7 @@ func main() {
 	k6Bin := flag.String("k6", "", "k6 可执行文件路径，留空按 K6_BIN/PATH 探测")
 	agents := flag.String("agents", "", "远程压测机列表，逗号分隔，形如 http://10.0.0.11:9090,http://10.0.0.12:9090")
 	maintain := flag.Duration("maintain", 6*time.Hour, "数据保留清理的间隔（仅在配置了保留期时生效）")
+	scheduleTick := flag.Duration("schedule-tick", 20*time.Second, "定时执行的检查间隔")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -122,6 +123,8 @@ func main() {
 	}
 
 	srv := api.New(st, orch, version, k6Version, log)
+	// 定时执行：按 tick 看有没有到点的规则。没有规则时这一跳只花一次空查询。
+	srv.StartScheduler(ctx, *scheduleTick)
 
 	httpSrv := &http.Server{
 		Addr:              *addr,

@@ -30,6 +30,20 @@ func TestIsProdHost(t *testing.T) {
 	}
 }
 
+// TestProdListWithPort 清单里照抄 baseUrl 带上端口时也要命中：
+// 门禁是「这台机器能不能压」，换个端口不该漏过去。
+func TestProdListWithPort(t *testing.T) {
+	p := &Policy{ProdHosts: []string{"127.0.0.1:18080", "api.prod.example.com:8443"}}
+	for _, host := range []string{"127.0.0.1", "127.0.0.1:9000", "api.prod.example.com"} {
+		if !p.IsProdHost(host) {
+			t.Errorf("IsProdHost(%q) 应为 true", host)
+		}
+	}
+	if p.IsProdHost("127.0.0.2") {
+		t.Error("清单外的 host 不该命中")
+	}
+}
+
 func TestCheckTargetNonProd(t *testing.T) {
 	p := &Policy{ProdHosts: []string{"api.prod.example.com"}}
 	if err := p.CheckTarget(specFor("http://127.0.0.1:8080", false), nil, ""); err != nil {

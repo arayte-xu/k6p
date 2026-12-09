@@ -370,10 +370,33 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sc, err := s.store.GetScenario(r.Context(), req.ScenarioID)
+	run, status, err := s.startScenarioRun(r.Context(), req)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "scenario not found")
+		// 拒绝也要留痕：谁想在什么场景上跑、被哪一条规则挡下。
+		action := "run.denied"
+		if status == http.StatusTooManyRequests {
+			action = "run.quota_denied"
+		}
+		s.audit(r, action, req.ScenarioID, err.Error())
+		writeErr(w, status, err.Error())
 		return
+	}
+	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", run.ScenarioID, max(1, req.Shards)))
+	if names := (&policy.Approval{Approvers: req.Approvers, ApprovedBy: req.ApprovedBy}).Names(); len(names) > 0 {
+		s.audit(r, "run.approved", run.ID,
+			fmt.Sprintf("approvers=%s ticket=%s requester=%s", strings.Join(names, ","), req.Ticket, run.TriggeredBy))
+	}
+	writeJSON(w, http.StatusCreated, run)
+}
+
+// startScenarioRun 是「发起一次执行」的唯一实现：HTTP 入口和定时调度都走这里，
+// 于是守卫、生产准入、配额、落库、起编排只有一份代码，不会出现「定时任务绕过了审批」。
+//
+// 返回的 int 是给 HTTP 层的状态码；调度器只关心是不是 nil。
+func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*store.Run, int, error) {
+	sc, err := s.store.GetScenario(ctx, req.ScenarioID)
+	if err != nil {
+		return nil, http.StatusNotFound, fmt.Errorf("scenario not found")
 	}
 
 	spec := sc.Spec
@@ -381,22 +404,18 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		spec.Target.Override = req.BaseURL
 	}
 	if _, err := engine.ResolveBaseURL(&spec); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, http.StatusBadRequest, err
 	}
 
 	plan, err := engine.BuildPlan(&spec, max(1, req.Shards))
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, http.StatusBadRequest, err
 	}
 
 	// 出站目标守卫：元数据地址、链路本地、非 local 环境的回环一律拒绝。
 	// 这一层挡手滑，硬边界在压测机的出站规则。
 	if err := policy.GuardTarget(&spec); err != nil {
-		s.audit(r, "run.denied", req.ScenarioID, err.Error())
-		writeErr(w, http.StatusForbidden, err.Error())
-		return
+		return nil, http.StatusForbidden, err
 	}
 
 	// 生产准入：命中 K6P_PROD_HOSTS 时，必须 spec.allowProdTest + 双人审批同时到。
@@ -407,17 +426,13 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		Ticket:     req.Ticket,
 		Reason:     req.Reason,
 	}, requester); err != nil {
-		s.audit(r, "run.denied", req.ScenarioID, err.Error())
-		writeErr(w, http.StatusForbidden, err.Error())
-		return
+		return nil, http.StatusForbidden, err
 	}
 
 	// 配额：同时进行中的执行数、当天次数、单次 VU。放在建 run 之前，
 	// 被挡下的请求不该在库里留下一条 failed 记录——那不是执行失败，是没开始。
-	if err := s.checkQuota(r.Context(), plan.TotalVUs); err != nil {
-		s.audit(r, "run.quota_denied", req.ScenarioID, err.Error())
-		writeErr(w, http.StatusTooManyRequests, err.Error())
-		return
+	if err := s.checkQuota(ctx, plan.TotalVUs); err != nil {
+		return nil, http.StatusTooManyRequests, err
 	}
 
 	run := &store.Run{
@@ -430,9 +445,8 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		PlannedRPS:   plan.TotalRPS,
 		TriggeredBy:  requester,
 	}
-	if err := s.store.CreateRun(r.Context(), run); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := s.store.CreateRun(ctx, run); err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 
 	shards := req.Shards
@@ -440,17 +454,10 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		shards = 2
 	}
 	if err := s.orch.Start(run, shards); err != nil {
-		_ = s.store.SetRunStatus(r.Context(), run.ID, store.RunFailed, err.Error())
-		writeErr(w, http.StatusConflict, err.Error())
-		return
+		_ = s.store.SetRunStatus(ctx, run.ID, store.RunFailed, err.Error())
+		return nil, http.StatusConflict, err
 	}
-
-	s.audit(r, "run.start", run.ID, fmt.Sprintf("scenario=%s shards=%d", sc.ID, shards))
-	if names := (&policy.Approval{Approvers: req.Approvers, ApprovedBy: req.ApprovedBy}).Names(); len(names) > 0 {
-		s.audit(r, "run.approved", run.ID,
-			fmt.Sprintf("approvers=%s ticket=%s requester=%s", strings.Join(names, ","), req.Ticket, requester))
-	}
-	writeJSON(w, http.StatusCreated, run)
+	return run, http.StatusCreated, nil
 }
 
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {

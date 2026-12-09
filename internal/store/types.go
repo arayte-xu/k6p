@@ -73,6 +73,24 @@ type Run struct {
 	EndedAt       *time.Time
 }
 
+// Schedule 是一条定时执行规则：某场景按 cron 表达式定期跑一次。
+//
+// NextRunAt 是算好的绝对时刻，不是每次现算：调度循环只回答「谁过期了」，
+// 表达式解析和时区换算都发生在写入的那一刻，出错也是当场能看见的 400。
+type Schedule struct {
+	ID           string
+	ScenarioID   string
+	ScenarioName string // 列表展示用，落库时不存，读的时候 join 出来
+	Cron         string
+	Shards       int
+	BaseURL      string
+	TriggeredBy  string
+	Enabled      bool
+	LastRunAt    *time.Time
+	NextRunAt    *time.Time
+	CreatedAt    time.Time
+}
+
 // Shard 是一个执行分片，对应一台 Agent 上的一个 k6 进程。
 type Shard struct {
 	ID          string

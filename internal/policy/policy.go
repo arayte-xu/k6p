@@ -106,7 +106,13 @@ func (p *Policy) IsProdHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	for _, pat := range p.ProdHosts {
+	for _, raw := range p.ProdHosts {
+		// 清单里写 host:port 是常见手误（照抄 baseUrl），也按 host 级别比对：
+		// 门禁是「这台机器能不能压」，端口换个号不该就漏过去。
+		pat := normalizeHost(raw)
+		if pat == "" {
+			continue
+		}
 		if strings.HasPrefix(pat, "*.") {
 			suffix := pat[1:] // ".example.com"
 			if strings.HasSuffix(h, suffix) || h == suffix[1:] {
@@ -151,6 +157,22 @@ func HostOfURL(raw string) string {
 		return ""
 	}
 	return normalizeHost(u.Host)
+}
+
+// IsProdTarget 判断这个 spec 会不会打到生产清单里的域名。
+//
+// 定时任务用它拒绝「无人值守地压生产」：审批的前提是有人在那一刻决定压，
+// 一个 cron 表达式没法在每次触发前把人叫醒。
+func (p *Policy) IsProdTarget(spec *model.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	base := spec.Target.Override
+	if base == "" {
+		base = spec.Target.BaseURL
+	}
+	host := HostOfURL(hostFromTemplate(base))
+	return host != "" && p.IsProdHost(host)
 }
 
 // CheckTarget 检查一次 run 的目标地址是否允许施压。

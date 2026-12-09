@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
@@ -95,6 +96,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/runs/{id}/compare", s.compareRun)
 	mux.HandleFunc("GET /api/v1/runs/{id}/export", s.exportReport)
 	mux.HandleFunc("GET /api/v1/runs/{id}/stream", s.stream)
+
+	mux.HandleFunc("GET /api/v1/schedules", s.listSchedules)
+	mux.HandleFunc("POST /api/v1/schedules", s.createSchedule)
+	mux.HandleFunc("PUT /api/v1/schedules/{id}", s.updateSchedule)
+	mux.HandleFunc("DELETE /api/v1/schedules/{id}", s.deleteSchedule)
 
 	mux.HandleFunc("GET /api/v1/agents", s.listAgents)
 	mux.HandleFunc("POST /api/v1/estimate", s.estimate)
@@ -233,12 +239,17 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 }
 
 func (s *Server) audit(r *http.Request, action, target, detail string) {
-	_ = s.store.AddAudit(r.Context(), &store.Audit{
-		Actor:  actorOf(r),
+	s.auditAs(r.Context(), actorOf(r), clientIP(r), action, target, detail)
+}
+
+// auditAs 用于没有 HTTP 请求的场景（定时触发）：actor 与来源显式给出。
+func (s *Server) auditAs(ctx context.Context, actor, ip, action, target, detail string) {
+	_ = s.store.AddAudit(ctx, &store.Audit{
+		Actor:  actor,
 		Action: action,
 		Target: target,
 		Detail: detail,
-		IP:     clientIP(r),
+		IP:     ip,
 	})
 }
 

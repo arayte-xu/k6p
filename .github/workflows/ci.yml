@@ -288,4 +288,74 @@ jobs:
           test "$(curl -sf http://127.0.0.1:18096/api/v1/policy | jq -r '.retention.runs')" = "7" || {
             echo "::error::policy 没暴露保留期"; exit 1; }
           kill "$RET_PID" || true
+      - name: 到点的定时规则应自动发起一次执行
+        run: |
+          ./bin/k6p-server -addr :18098 -db /tmp/k6p-sch.db -work /tmp/runs-sch \
+              -schedule-tick 1s > /tmp/sch-server.log 2>&1 &
+          SCH_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18098/healthz >/dev/null && break; sleep 0.5; done
+
+          jq -n '{version:1,name:"定时冒烟",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
+                  load:{model:"constant-vus",vus:2,duration:"5s"},
+                  flow:[{id:"root",method:"GET",path:"/"}]}' > /tmp/sch-spec.json
+          jq -n --slurpfile s /tmp/sch-spec.json '{name:"定时冒烟", spec:$s[0]}' > /tmp/sch-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/sch-scn.json \
+               http://127.0.0.1:18098/api/v1/scenarios > /tmp/sch-scn-resp.json || {
+            echo "::error::建场景失败"; cat /tmp/sch-scn-resp.json; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/sch-scn-resp.json)
+
+          # 非法表达式必须当场拒，别等到触发时才炸。
+          CODE=$(curl -s -o /tmp/sch-bad.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+               -d "{\"scenarioId\":\"$SCN\",\"cron\":\"* * *\",\"shards\":1}" \
+               http://127.0.0.1:18098/api/v1/schedules)
+          test "$CODE" = "400" || { echo "::error::非法 cron 没被拒（$CODE）"; cat /tmp/sch-bad.json; exit 1; }
+
+          curl -sf -X POST -H 'Content-Type: application/json' \
+               -d "{\"scenarioId\":\"$SCN\",\"cron\":\"0 9 * * *\",\"shards\":1}" \
+               http://127.0.0.1:18098/api/v1/schedules > /tmp/sch-resp.json || {
+            echo "::error::建定时规则失败"; cat /tmp/sch-resp.json; exit 1; }
+          SCH=$(jq -r '.ID' /tmp/sch-resp.json)
+          jq -c '{id:.ID,cron:.Cron,next:.NextRunAt,enabled:.Enabled}' /tmp/sch-resp.json
+          test "$(jq -r '.Enabled' /tmp/sch-resp.json)" = "true" || { echo "::error::新建规则不是启用状态"; exit 1; }
+
+          # 把 next_run_at 拨到过去，模拟「时间到了」，不靠真等一分钟。
+          sqlite3 /tmp/k6p-sch.db "UPDATE schedule SET next_run_at='2026-01-01T00:00:00Z' WHERE id='$SCH';"
+          for i in $(seq 1 40); do
+            N=$(curl -sf "http://127.0.0.1:18098/api/v1/runs?scenarioId=$SCN" | jq 'length')
+            [ "${N:-0}" -ge 1 ] && break
+            sleep 1
+          done
+          curl -sf "http://127.0.0.1:18098/api/v1/runs?scenarioId=$SCN" > /tmp/sch-runs.json
+          jq -c '.[0] | {id:.ID,by:.TriggeredBy,shards:.Shards}' /tmp/sch-runs.json
+          test "$(jq -r '.[0].TriggeredBy' /tmp/sch-runs.json)" = "schedule" || {
+            echo "::error::定时规则没有自动发起执行"; cat /tmp/sch-runs.json; tail -20 /tmp/sch-server.log; exit 1; }
+
+          # 触发后下一次必须推后，否则会每 20 秒重复发起、把审计刷满。
+          curl -sf http://127.0.0.1:18098/api/v1/schedules > /tmp/sch-list.json
+          jq -c '.[0] | {last:.LastRunAt,next:.NextRunAt}' /tmp/sch-list.json
+          test "$(jq -r '.[0].LastRunAt' /tmp/sch-list.json)" != "null" || {
+            echo "::error::没有记录上次执行时间"; exit 1; }
+          test "$(jq -r '.[0].NextRunAt' /tmp/sch-list.json)" != "2026-01-01T00:00:00Z" || {
+            echo "::error::触发后没有推进下一次"; exit 1; }
+
+          # 生产目标不许定时：没人现场审批，双人复核的前提不成立。
+          K6P_PROD_HOSTS="127.0.0.1:18080" ./bin/k6p-server -addr :18100 -db /tmp/k6p-sch-prod.db \
+              -work /tmp/runs-sch-prod > /tmp/sch-prod.log 2>&1 &
+          PROD_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18100/healthz >/dev/null && break; sleep 0.5; done
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/sch-scn.json \
+               http://127.0.0.1:18100/api/v1/scenarios > /tmp/sch-prod-scn.json
+          PSCN=$(jq -r '.ID // .id' /tmp/sch-prod-scn.json)
+          CODE=$(curl -s -o /tmp/sch-prod-resp.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+               -d "{\"scenarioId\":\"$PSCN\",\"cron\":\"0 9 * * *\",\"shards\":1}" \
+               http://127.0.0.1:18100/api/v1/schedules)
+          cat /tmp/sch-prod-resp.json; echo
+          test "$CODE" = "400" || { echo "::error::生产目标竟然可以定时（$CODE）"; exit 1; }
+          # 被拒也得留痕，否则事后查不出「谁想把生产挂到定时上」。
+          curl -sf http://127.0.0.1:18100/api/v1/audit > /tmp/sch-prod-audit.json
+          test "$(jq '[.[] | select(.Action=="schedule.rejected")] | length' /tmp/sch-prod-audit.json)" -ge 1 || {
+            echo "::error::生产目标被拒没有审计"; cat /tmp/sch-prod-audit.json; exit 1; }
+
+          kill "$PROD_PID" "$SCH_PID" || true
+          echo "schedule e2e ok"
 

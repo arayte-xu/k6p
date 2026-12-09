@@ -190,6 +190,7 @@ async function route(view, id) {
   if (view === 'runs') return renderRuns();
   if (view === 'run') return renderRunDetail(id);
   if (view === 'agents') return renderAgents();
+  if (view === 'schedules') return renderSchedules();
   renderDash();
 }
 
@@ -1367,6 +1368,113 @@ async function renderAgents() {
       </table>`}
     </div>
   `;
+}
+
+/* ------------------------------------------------------------------ 定时 */
+
+// 定时执行：每行一条规则。这里不做「人性化 cron」，只在下一次触发时间上给人看真话——
+// 「每天 3:00」写错了表达式，下一次触发时间会立刻暴露出来。
+async function renderSchedules() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  let list = [], scenarios = [];
+  try {
+    [list, scenarios] = await Promise.all([
+      api('/api/v1/schedules'), api('/api/v1/scenarios'),
+    ]);
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+
+  const rel = iso => {
+    if (!iso) return '—';
+    const t = new Date(iso);
+    const diff = (t - Date.now()) / 1000;
+    const abs = Math.abs(diff);
+    if (abs < 60) return diff >= 0 ? '马上' : '刚刚';
+    const unit = abs < 3600 ? [Math.round(abs / 60), '分钟'] : abs < 86400 ? [Math.round(abs / 3600), '小时'] : [Math.round(abs / 86400), '天'];
+    return diff >= 0 ? `${unit[0]} ${unit[1]}后` : `${unit[0]} ${unit[1]}前`;
+  };
+
+  app.innerHTML = `
+    <div class="card">
+      <h3>新建定时执行</h3>
+      <div class="row">
+        <select id="sch-scenario">
+          ${scenarios.map(s => `<option value="${esc(s.ID)}">${esc(s.Name)}</option>`).join('')}
+        </select>
+        <input id="sch-cron" class="mono" placeholder="*/30 * * * *" style="width:160px">
+        <button class="btn" id="sch-create">添加</button>
+        <span class="muted">五字段 cron（分 时 日 月 周），按控制面本地时区。生产目标不允许定时。</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>规则（${list.length}）</h3>
+      ${list.length === 0 ? `<div class="muted">还没有定时规则。适合放「每天上班前跑一次冒烟」这种固定节奏。</div>` : `
+      <table>
+        <thead><tr><th>场景</th><th>表达式</th><th>下次</th><th>上次</th><th>分片</th><th>状态</th><th></th></tr></thead>
+        <tbody>
+          ${list.map(s => `
+            <tr>
+              <td>${s.ScenarioName ? `<a href="#/scenario/${esc(s.ScenarioID)}">${esc(s.ScenarioName)}</a>` : `<span class="muted">${esc(s.ScenarioID)}</span>`}</td>
+              <td class="mono">${esc(s.Cron)}</td>
+              <td>${rel(s.NextRunAt)}</td>
+              <td>${rel(s.LastRunAt)}</td>
+              <td class="num">${fmt(s.Shards)}</td>
+              <td>${s.Enabled ? '<span class="tag pass">启用</span>' : '<span class="tag">停用</span>'}</td>
+              <td class="row">
+                <button class="btn" data-toggle="${esc(s.ID)}" data-on="${s.Enabled}">${s.Enabled ? '停用' : '启用'}</button>
+                <button class="btn" data-del="${esc(s.ID)}">删除</button>
+              </td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>
+  `;
+
+  const create = document.getElementById('sch-create');
+  if (create) {
+    create.onclick = async () => {
+      const scenarioId = document.getElementById('sch-scenario').value;
+      const expr = document.getElementById('sch-cron').value.trim();
+      if (!expr) return toast('先填一个 cron 表达式', true);
+      try {
+        await api('/api/v1/schedules', {
+          method: 'POST',
+          body: JSON.stringify({ scenarioId, cron: expr, shards: 2 }),
+        });
+        toast('已添加');
+        renderSchedules();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+  }
+
+  app.querySelectorAll('button[data-toggle]').forEach(b => {
+    b.onclick = async () => {
+      try {
+        await api('/api/v1/schedules/' + encodeURIComponent(b.dataset.toggle), {
+          method: 'PUT',
+          body: JSON.stringify({ enabled: b.dataset.on !== 'true' }),
+        });
+        renderSchedules();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+  });
+  app.querySelectorAll('button[data-del]').forEach(b => {
+    b.onclick = async () => {
+      if (!confirm('删掉这条定时规则？已经在跑的执行不受影响。')) return;
+      try {
+        await api('/api/v1/schedules/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' });
+        renderSchedules();
+      } catch (e) {
+        toast(e.message, true);
+      }
+    };
+  });
 }
 
 /* ------------------------------------------------------------------ 启动 */

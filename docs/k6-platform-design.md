@@ -2301,3 +2301,150 @@ level=INFO msg="retention: cleaned" runs=1 samples=61 audit=1
 60. **日志要报「一起删了多少」。** 整条删除时时间线是连带走的，如果 `Result.Samples` 只统计
     「单独删采样」那条路径，日志会打印 `samples=0`，运维看到的第一反应是「清理没生效」。
     现在 `DeleteRunsEndedBefore` 返回执行数 + 连带采样数，两者相加后再报。
+---
+
+## 34. 定时执行：让「每天上班前先冒烟」不用人记
+
+### 34.1 问题:最常用的用法是人每天点一次
+
+平台做到这里,最典型的日常用法已经稳定下来了:每天上班前挑一个冒烟场景,点一下「发起」,看一眼报告,确认预发没坏。
+这件事**每天都要发生,而且每天都一样**——凡是「每天都一样」的手工活,迟早会忘,忘了的那天恰好就是发布前。
+
+定时执行要解决的就是这一件事:把「哪个场景、什么时候跑」写成规则存在库里,由控制面自己到点发起,
+发起出来的执行和人点出来的执行**完全同构**(同样的分片、同样的报告、同样的基线对比),只是 `triggered_by` 是 `schedule`。
+
+### 34.2 自己写五字段 cron,不引依赖
+
+标准库没有 cron,引一个第三方库能省两百行,但这里选择自己写(`internal/cron`),原因有三条:
+
+- **语义要可控。** 不同库对「`dom` 和 `dow` 同时指定」的处理不一致(有的取「或」,有的取「与」),
+  而这直接决定「每月 1 号且是周一」到底什么时候跑。经典 cron 是**或**,这里就跟经典一致。
+- **要能解释错误。** 用户写错表达式时,需要告诉他错在第几段、哪一位,而不是一个 `parse error`。
+- **依赖越少越好在离线环境跑。** 整个平台只用了一个非标准库依赖(SQLite 驱动),不想为两百行再加一个。
+
+支持的范围:
+
+```
+分 时 日 月 周
+*       每一位
+*/n     每 n
+a       固定值
+a-b     区间
+a-b/n   区间内每 n
+a,b,c   组合
+@hourly / @daily / @weekly / @monthly
+```
+
+细节上有两个容易忽略的地方:
+
+- **周日既是 0 也是 7。** 两种写法都有人用,都认。不认的话「`7` 表示周日」的规则会静默变成非法值。
+- **`dom` 与 `dow` 都限定时按「或」。** 只限定一个时另一个按「不参与」——如果按「与」去要求两个字段同时满足,
+  `0 9 1 * 1`(1 号且周一)会变成一季度才跑一次,人的直觉不是这个。
+
+`Next(now)` 的算法是字段跳跃而不是逐分钟试探:先按月跳到命中的月,再按小时跳,再按分钟跳,
+5 年内找不到命中就报错(比如 `0 0 30 2 *` 这种永不存在的日期),不让它悄悄返回一个错误的时间。
+
+### 34.3 一张表 + 一个 tick
+
+```sql
+CREATE TABLE schedule (
+  id TEXT PRIMARY KEY, scenario_id TEXT NOT NULL, cron TEXT NOT NULL,
+  shards INTEGER NOT NULL DEFAULT 0, base_url TEXT NOT NULL DEFAULT '',
+  triggered_by TEXT NOT NULL DEFAULT 'schedule', enabled INTEGER NOT NULL DEFAULT 1,
+  last_run_at TEXT, next_run_at TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX idx_schedule_next ON schedule(enabled, next_run_at);
+```
+
+`next_run_at` 是唯一的驱动字段:控制面每 `-schedule-tick`(默认 20 秒)扫一次
+「`enabled=1` 且 `next_run_at <= now`」的规则,逐条发起,然后**无论如何都**把
+`last_run_at = now`、`next_run_at = 表达式算出的下一次`写回去。
+
+三个设计决定值得单独说:
+
+1. **触发失败也必须推进 `next_run_at`。** 这不是宽容,是防呆。不推进的话,一条被配额挡下的规则会
+   每 20 秒重试一次:审计表 20 秒多一条 `schedule.run_failed`,一天 4320 条,把真正要看的东西埋掉。
+   下一次机会本来就在表达式里,不需要用重试去抢。
+2. **`DueSchedules` 把行读出来在 Go 里比时间。** 这是第 33 章踩坑 58 的同一条教训:
+   `RFC3339Nano` 字符串的字典序在整秒边界会反,`…00Z` 和 `…00.5Z` 比出来是错的。
+3. **库里的表达式非法就停用这条规则。** 表达式在入库时校验过,走到这一步说明有人手改了库:
+   停掉并 `Warn`,而不是每 20 秒报一次错。
+
+tick 是**单机单循环**的:同一台控制面里只有一个 goroutine 在扫,不需要分布式锁。
+代价是控制面多副本时会重复触发——这一点在 34.7 里明说,不假装它存在。
+
+### 34.4 定时不许压生产
+
+这是本章唯一一条硬规则,而且是**在创建规则时就拒**,不是触发时再判:
+
+```
+$ curl -s -X POST localhost:18088/api/v1/schedules \
+    -d '{"scenarioId":"scn_...","cron":"0 9 * * *"}'
+{"error":"定时执行不能指向生产目标：触发时没有人在场审批，请改用人工发起"}
+```
+
+原因很直接:第 31 章的双人复核,前提是**有人在那一刻做决定**。cron 表达式没法在每次触发前把人叫醒,
+也没法填工单号;让它压生产,等于把「两个人签字」降级成「一个人写了个表达式」。
+所以 `policy.IsProdTarget(spec)` 命中的场景,定时入口直接关掉——要压生产,回人工发起。
+
+拒绝本身进审计(`schedule.rejected`,带 `reason=prod-target cron=...`):
+事后要查的是「谁想把生产挂到定时上」,这条记录比错误提示有用。
+
+顺带修了一个真问题:生产清单里写 `host:port`(照抄 baseUrl 的常见手误)原来不命中,
+因为 `normalizeHost` 只对**被比的 host** 去掉了端口,清单那一侧没去。
+现在两侧都归一化——门禁是「这台机器能不能压」,换个端口号不该漏过去。
+
+### 34.5 一次执行,两个入口,一份守卫
+
+定时触发不能复制一份 `startRun` 的逻辑:准入、配额、落库、起编排、审计,任何一处漏掉,
+定时就成了绕过护栏的后门。所以把原来的 `startRun` 拆成两层:
+
+```go
+func (s *Server) startRun(w http.ResponseWriter, r *http.Request)      // HTTP 壳:解码 + 写响应 + 审计
+func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*store.Run, int, error)  // 共用:校验/准入/配额/落库/起编排
+```
+
+HTTP 与调度都走 `startScenarioRun`,拒绝路径由调用方写审计(HTTP 写 `run.denied` / `run.quota_denied`,
+调度写 `schedule.run_failed`)。为此新增了 `auditAs(ctx, actor, ip, ...)`:
+调度没有 `*http.Request`,不能靠 `actorOf(r)` 取人——它自己就是 actor,叫 `scheduler`。
+
+### 34.6 实测
+
+一条 `*/2 * * * *` 的规则,场景 2 VU / 5s 打本地静态站,把 `next_run_at` 拨到 30 秒前模拟「时间到了」:
+
+```
+POST /api/v1/schedules        -> 201 {"ID":"sch_453dc2cc50eda7bd","Cron":"*/2 * * * *","Enabled":true,"NextRunAt":"2026-12-09T12:44:00+08:00"}
+tick(2s) 之后
+GET  /api/v1/runs             -> run_7aa349cb714d310a  running  by=schedule
+GET  /api/v1/schedules        -> LastRunAt=2026-12-09T04:42:32Z  NextRunAt=2026-12-09T04:44:00Z
+```
+
+也就是说:规则自己发起了一次执行(`triggered_by=schedule`),并且**没有**在下一秒重复发起——
+`next_run_at` 已经跳到下一个偶数分钟。
+
+控制台(`docs/assets/ui-schedules.png`):「定时」页上半是新规则表单(场景下拉 + 表达式输入),
+下半是规则表——场景 / 表达式 / 下次(相对时间)/ 上次 / 分片 / 状态 / 停用 / 删除。
+「下次」写的是人话(`1 分钟后`、`刚刚`),没人想在列表里读 RFC3339。
+
+### 34.7 边界
+
+- **不补跑错过的点。** 控制面停了三天再起来,不会把过去三天的执行全部补出来——补跑出来的数字是错的,
+  它反映的是此刻的系统,不是当时。起来之后只算「下一次」。
+- **不做重试。** 触发失败(配额满了、场景被删了)就等下一个点,理由见 34.3。
+- **不做依赖链 / 任务编排。** 「A 跑完再跑 B」是另一个产品形态;这里只有「到点就跑一次」。
+- **单机调度。** 多副本控制面会重复触发。真要跑多副本,得先把 SQLite 换掉,再给 tick 加租约——
+  现阶段不假装有。
+- **时区用控制面本地时区。** `0 9 * * *` 是控制面所在机器的 9 点。跨时区团队要注意这一条,
+  UI 上已经写明「按控制面本地时区」。
+
+### 34.8 踩坑
+
+61. **「失败就重试」在定时场景里是反模式。** 第一版没推进 `next_run_at`,被配额挡下的规则每 tick 重试,
+    审计瞬间刷满。**周期任务的重试单位是周期,不是 tick。**
+62. **无请求的审计要单独一条路。** 调度触发时没有 `*http.Request`,`actorOf(r)` 会 panic 或者记成空 actor。
+    审计的「谁」在无人值守场景里恰恰是最重要的信息,不能糊过去——所以有了 `auditAs`。
+63. **join 查询别用「共享列串 + `s.` 前缀」。** 把 `scheduleCols` 拼在 `SELECT s.` 后面,
+    只有第一列被限定,后面几十列全是裸列名,`scenario_id` 在两表同名时直接 500。
+    列串这种复用在单表查询里很省事,一旦 join 就得逐列写前缀。
+64. **环境变量里的 `host:port` 不命中生产清单。** 见 34.4:两侧归一化才对等。
+    这类「配置写法不同、语义相同」的漏洞最好用一条测试钉住(`TestProdListWithPort`)。

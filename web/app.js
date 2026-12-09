@@ -30,12 +30,20 @@ function actor() {
   try { return localStorage.getItem('k6p.actor') || ''; } catch (e) { return ''; }
 }
 
+/* project 是「我现在看哪个项目」。它只影响概览上的项目配额读数，
+   执行归哪个项目由场景决定——请求头改不了执行归属，那是故意的。 */
+function project() {
+  try { return localStorage.getItem('k6p.project') || ''; } catch (e) { return ''; }
+}
+
 async function api(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
   const t = token();
   if (t) headers['Authorization'] = 'Bearer ' + t;
   const who = actor();
   if (who) headers['X-K6P-Actor'] = who;
+  const proj = project();
+  if (proj) headers['X-K6P-Project'] = proj;
   const res = await fetch(path, { ...opts, headers });
   const text = await res.text();
   let data = null;
@@ -323,6 +331,17 @@ async function renderDash() {
   if (q.maxVUs) quotaItems.push(`<span class="tag pass">单次 ≤ ${q.maxVUs} VU</span>`);
   // 按人配额：全局还剩多少是一回事，我还能不能再跑是另一回事。
   // 只有真的配了才显示，否则「我 0/不限」会占满一行还什么都说明不了。
+  // 按项目：一行「checkout 进行中 1/2」。项目名来自右上角的项目按钮。
+  const pu = q.projectUsage || {};
+  if (q.perProject && q.project) {
+    const pj = esc(q.project);
+    if (pu.maxActive) {
+      quotaItems.push(`<span class="tag ${pu.active >= pu.maxActive ? 'doubtful' : 'pass'}">项目 ${pj} 进行中 ${pu.active}/${pu.maxActive}</span>`);
+    }
+    if (pu.maxDaily) {
+      quotaItems.push(`<span class="tag ${pu.today >= pu.maxDaily ? 'doubtful' : 'pass'}">项目 ${pj} 今日 ${pu.today}/${pu.maxDaily}</span>`);
+    }
+  }
   const mine = q.mine || {};
   if (q.perUser && q.actor) {
     const who = esc(q.actor);
@@ -534,6 +553,10 @@ async function renderScenarioEditor(id) {
           <input id="name" value="${esc(name)}" placeholder="例如 订单主链路">
         </div>
         <div class="field">
+          <label>项目（按项目配额按它算，留空就是 default）</label>
+          <input id="project" value="${esc(scenario ? scenario.ProjectID || 'default' : 'default')}" placeholder="default">
+        </div>
+        <div class="field">
           <label>TestSpec（JSON）</label>
           <textarea id="spec">${esc(JSON.stringify(spec, null, 2))}</textarea>
         </div>
@@ -576,7 +599,11 @@ async function renderScenarioEditor(id) {
     } catch (e) {
       throw new Error('JSON 解析失败：' + e.message);
     }
-    return { name: document.getElementById('name').value.trim(), spec: parsed };
+    return {
+      name: document.getElementById('name').value.trim(),
+      spec: parsed,
+      projectId: document.getElementById('project').value.trim() || 'default',
+    };
   };
 
   document.getElementById('ai-gen').onclick = async () => {
@@ -656,14 +683,14 @@ async function renderScenarioEditor(id) {
       if (scenario) {
         const up = await api('/api/v1/scenarios/' + scenario.ID, {
           method: 'PUT',
-          body: JSON.stringify({ name: body.name, spec: body.spec }),
+          body: JSON.stringify({ name: body.name, spec: body.spec, projectId: body.projectId }),
         });
         toast('已保存 v' + up.SpecVersion);
         navigate('#/scenario/' + up.ID);
       } else {
         const created = await api('/api/v1/scenarios', {
           method: 'POST',
-          body: JSON.stringify({ name: body.name, spec: body.spec }),
+          body: JSON.stringify({ name: body.name, spec: body.spec, projectId: body.projectId }),
         });
         toast('场景已创建');
         navigate('#/scenario/' + created.ID);
@@ -816,7 +843,7 @@ async function renderRunDetail(id) {
     <div class="row" style="justify-content:space-between;margin-bottom:12px">
       <div>
         <div style="font-size:16px;font-weight:600">${esc(data.run.ScenarioName)}</div>
-        <div class="muted mono" style="font-size:12px">${esc(data.run.ID)}</div>
+        <div class="muted mono" style="font-size:12px">${esc(data.run.ID)}${data.run.ProjectID ? ` · 项目 ${esc(data.run.ProjectID)}` : ''}${data.run.Actor ? ` · ${esc(data.run.Actor)}` : ''}</div>
       </div>
       <div class="row">
         <span id="run-status">${statusTag(data.run.Status)}</span>
@@ -1542,8 +1569,30 @@ function bindActor() {
   paint();
 }
 
+function bindProject() {
+  const btn = document.getElementById('project-btn');
+  if (!btn) return;
+  const paint = () => {
+    const p = project();
+    btn.textContent = p ? p : '未选项目';
+    btn.className = 'pill' + (p ? ' ok' : '');
+    btn.title = p
+      ? `当前项目：${p}（点一下修改）。只影响概览上的项目配额读数，执行归属看场景`
+      : '点一下填项目名，概览上就会显示本项目还能跑几次';
+  };
+  btn.onclick = () => {
+    const v = window.prompt('你所在的项目（按项目配额按它算；留空表示不看）：', project());
+    if (v == null) return;
+    try { localStorage.setItem('k6p.project', v.trim()); } catch (e) { /* 隐私模式忽略 */ }
+    paint();
+    route(parseHash().view, parseHash().id);
+  };
+  paint();
+}
+
 (async function boot() {
   bindActor();
+  bindProject();
   await pollHealth();
   setInterval(pollHealth, 20000);
   const { view, id } = parseHash();

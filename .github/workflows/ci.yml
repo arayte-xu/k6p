@@ -492,3 +492,76 @@ jobs:
 
           kill "$WEAK_PID" "$STRONG_PID" "$PLACE_PID" || true
           echo "placement e2e ok"
+      - name: 四条执行来自四个人，却全在同一个项目里
+        run: |
+          # 全局 10 个、每个项目 1 个：alice 和 bob 各开一次 checkout，
+          # 两个人都没超自己的额度，但项目已经满了——按人配额看不见这件事。
+          K6P_MAX_ACTIVE_RUNS=10 K6P_MAX_ACTIVE_RUNS_PER_PROJECT=1 ./bin/k6p-server -addr :18106 -db /tmp/k6p-proj.db -work /tmp/runs-proj > /tmp/proj-server.log 2>&1 &
+          PROJ_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18106/healthz >/dev/null && break; sleep 0.5; done
+
+          jq -n --slurpfile s /tmp/place-spec.json '{name:"结算链路", projectId:"checkout", spec:$s[0]}' > /tmp/proj-co.json
+          jq -n --slurpfile s /tmp/place-spec.json '{name:"搜索链路", projectId:"search", spec:$s[0]}' > /tmp/proj-se.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/proj-co.json http://127.0.0.1:18106/api/v1/scenarios > /tmp/proj-co.out || {
+            echo "::error::建 checkout 场景失败"; cat /tmp/proj-co.out; exit 1; }
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/proj-se.json http://127.0.0.1:18106/api/v1/scenarios > /tmp/proj-se.out || {
+            echo "::error::建 search 场景失败"; cat /tmp/proj-se.out; exit 1; }
+          jq -n --slurpfile s /tmp/place-spec.json '{name:"支付链路", projectId:"payment", spec:$s[0]}' > /tmp/proj-pa.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/proj-pa.json \
+               http://127.0.0.1:18106/api/v1/scenarios > /tmp/proj-pa.out || {
+            echo "::error::建 payment 场景失败"; cat /tmp/proj-pa.out; exit 1; }
+          CO=$(jq -r '.ID // .id' /tmp/proj-co.out)
+          SE=$(jq -r '.ID // .id' /tmp/proj-se.out)
+          PA=$(jq -r '.ID // .id' /tmp/proj-pa.out)
+          test "$(jq -r '.ProjectID' /tmp/proj-co.out)" = "checkout" || {
+            echo "::error::场景没记住项目"; cat /tmp/proj-co.out; exit 1; }
+          echo "checkout=$CO search=$SE payment=$PA"
+
+          post() { # $1=actor $2=scenario $3=project header
+            curl -s -o /tmp/proj-resp.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "X-K6P-Actor: $1" -H "X-K6P-Project: $3" -d "{\"scenarioId\":\"$2\",\"shards\":1}" http://127.0.0.1:18106/api/v1/runs
+          }
+
+          P1=$(post alice "$CO" checkout)
+          test "$P1" = "201" || { echo "::error::alice 第一次应 201（$P1）"; cat /tmp/proj-resp.json; exit 1; }
+          test "$(jq -r '.ProjectID' /tmp/proj-resp.json)" = "checkout" || {
+            echo "::error::执行没记上项目"; cat /tmp/proj-resp.json; exit 1; }
+
+          # bob 也没超自己的额度，但 checkout 这个项目已经占满了。
+          P2=$(post bob "$CO" checkout)
+          cat /tmp/proj-resp.json; echo
+          test "$P2" = "429" || { echo "::error::bob 应被项目配额挡下（$P2）"; exit 1; }
+          grep -q 'checkout' /tmp/proj-resp.json || { echo "::error::提示没说是哪个项目"; exit 1; }
+          grep -q 'K6P_MAX_ACTIVE_RUNS_PER_PROJECT' /tmp/proj-resp.json || {
+            echo "::error::提示没告诉人改哪个变量"; exit 1; }
+
+          # 换个项目就该放行。
+          P3=$(post alice "$SE" search)
+          test "$P3" = "201" || { echo "::error::别的项目不该被挡（$P3）"; cat /tmp/proj-resp.json; exit 1; }
+          test "$(jq -r '.ProjectID' /tmp/proj-resp.json)" = "search" || {
+            echo "::error::search 的执行记错了项目"; exit 1; }
+
+          # 项目归属只看场景，请求头不能改账：拿「已满的 checkout」头去跑 payment 的场景，
+          # 既不该被挡，也不该记到 checkout 名下。
+          P4=$(post alice "$PA" checkout)
+          test "$P4" = "201" || { echo "::error::请求头不该影响配额判定（$P4）"; cat /tmp/proj-resp.json; exit 1; }
+          test "$(jq -r '.ProjectID' /tmp/proj-resp.json)" = "payment" || {
+            echo "::error::项目被请求头带跑了"; cat /tmp/proj-resp.json; exit 1; }
+
+          curl -sf "http://127.0.0.1:18106/api/v1/runs?scenarioId=$CO" > /tmp/proj-runs.json
+          jq -c '.[] | {id:.ID,project:.ProjectID,actor:.Actor}' /tmp/proj-runs.json
+
+          curl -sf -H 'X-K6P-Project: checkout' -H 'X-K6P-Actor: alice' http://127.0.0.1:18106/api/v1/policy > /tmp/proj-pol.json
+          jq -c '{perProject:.quota.perProject,project:.quota.project,usage:.quota.projectUsage}' /tmp/proj-pol.json
+          test "$(jq -r '.quota.perProject' /tmp/proj-pol.json)" = "true" || {
+            echo "::error::policy 没给 perProject 标记"; exit 1; }
+          test "$(jq -r '.quota.project' /tmp/proj-pol.json)" = "checkout" || {
+            echo "::error::policy 没回显项目"; exit 1; }
+          test "$(jq -r '.quota.projectUsage.maxActive' /tmp/proj-pol.json)" = "1" || {
+            echo "::error::policy 没给项目上限"; exit 1; }
+
+          curl -sf http://127.0.0.1:18106/api/v1/audit > /tmp/proj-audit.json
+          test "$(jq '[.[] | select(.Action=="run.quota_denied")] | length' /tmp/proj-audit.json)" -ge 1 || {
+            echo "::error::被项目配额拒绝没有审计"; exit 1; }
+
+          kill "$PROJ_PID" || true
+          echo "per-project quota e2e ok"

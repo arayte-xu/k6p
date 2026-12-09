@@ -69,7 +69,10 @@ type Run struct {
 	TriggeredBy   string
 	// Actor 是发起的这个人（X-K6P-Actor / CLI -requester / 调度器）。
 	// 它和 TriggeredBy 不是一回事：TriggeredBy 说「怎么发起的」，Actor 说「谁」。
-	Actor     string
+	Actor string
+	// ProjectID 是这次执行算在哪个项目头上，从场景继承（场景改了项目，旧执行不变）。
+	// 按项目配额靠它：一个团队占满平台时，被挡的应该是这个团队。
+	ProjectID string
 	Error     string
 	CreatedAt time.Time
 	StartedAt *time.Time

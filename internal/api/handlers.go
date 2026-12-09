@@ -48,6 +48,9 @@ type scenarioRequest struct {
 	Name string            `json:"name"`
 	Spec model.Spec        `json:"spec"`
 	Tags map[string]string `json:"tags,omitempty"`
+	// ProjectID 决定这个场景的执行算在谁头上。不填就是 default——
+	// 单团队部署不该被要求先想清楚多租户。
+	ProjectID string `json:"projectId,omitempty"`
 }
 
 func (s *Server) listScenarios(w http.ResponseWriter, r *http.Request) {
@@ -84,7 +87,8 @@ func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Spec.Normalize()
 
-	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode)}
+	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode),
+		ProjectID: defaultStr(req.ProjectID, "default")}
 	if sc.Mode == "" {
 		sc.Mode = string(model.ModeLoad)
 	}
@@ -135,6 +139,9 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 	existing.Spec = req.Spec
 	existing.Tags = req.Tags
 	existing.Mode = string(req.Spec.Mode)
+	if req.ProjectID != "" {
+		existing.ProjectID = req.ProjectID
+	}
 
 	if err := s.store.UpdateScenario(r.Context(), existing); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -379,6 +386,12 @@ func resolveActor(r *http.Request, triggeredBy string) string {
 	return v
 }
 
+// resolveProject 取「这次算在哪个项目」。头里有就用头的，没有就空——
+// 空表示不按项目算账，而不是替你编一个 default（场景自己有 default）。
+func resolveProject(r *http.Request) string {
+	return strings.TrimSpace(r.Header.Get("X-K6P-Project"))
+}
+
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	var req startRunRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -456,7 +469,10 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 
 	// 配额：同时进行中的执行数、当天次数、单次 VU。放在建 run 之前，
 	// 被挡下的请求不该在库里留下一条 failed 记录——那不是执行失败，是没开始。
-	if err := s.checkQuota(ctx, requester, plan.TotalVUs); err != nil {
+	// 项目从场景继承：执行归谁，看场景写在哪个项目下。
+	// 不读请求头——否则谁都能把一次 500 VU 的执行记到别人项目头上。
+	project := defaultStr(sc.ProjectID, "default")
+	if err := s.checkQuota(ctx, requester, project, plan.TotalVUs); err != nil {
 		return nil, http.StatusTooManyRequests, err
 	}
 
@@ -470,6 +486,7 @@ func (s *Server) startScenarioRun(ctx context.Context, req startRunRequest) (*st
 		PlannedRPS:   plan.TotalRPS,
 		TriggeredBy:  defaultStr(req.TriggeredBy, "ui"),
 		Actor:        requester,
+		ProjectID:    project,
 	}
 	if err := s.store.CreateRun(ctx, run); err != nil {
 		return nil, http.StatusInternalServerError, err
@@ -857,13 +874,17 @@ func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) {
 
 // quotaUsage 统计一次发起时的用量：全局两项 + 按人两项。
 // 统计失败不拦人：配额是保护，不是单点故障——数据库读不出来时宁可放行也不要全站停摆。
-func (s *Server) quotaUsage(ctx context.Context, actor string, vus int) quota.Usage {
+func (s *Server) quotaUsage(ctx context.Context, actor, project string, vus int) quota.Usage {
 	active, _ := s.store.ListActiveRuns(ctx)
 	now := time.Now()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	todayRuns, _ := s.store.CountRunsSince(ctx, today)
 
-	u := quota.Usage{Active: len(active), Today: todayRuns, VUs: vus, Actor: actor}
+	u := quota.Usage{Active: len(active), Today: todayRuns, VUs: vus, Actor: actor, Project: project}
+	if project != "" {
+		u.ProjectActive, _ = s.store.CountActiveRunsByProject(ctx, project)
+		u.ProjectToday, _ = s.store.CountRunsSinceByProject(ctx, project, today)
+	}
 	if actor != "" {
 		u.ActorActive, _ = s.store.CountActiveRunsByActor(ctx, actor)
 		u.ActorToday, _ = s.store.CountRunsSinceByActor(ctx, actor, today)
@@ -872,17 +893,17 @@ func (s *Server) quotaUsage(ctx context.Context, actor string, vus int) quota.Us
 }
 
 // checkQuota 统计当前用量并交给 quota.Limits 判定。
-func (s *Server) checkQuota(ctx context.Context, actor string, vus int) error {
+func (s *Server) checkQuota(ctx context.Context, actor, project string, vus int) error {
 	if s.quota == (quota.Limits{}) {
 		return nil
 	}
-	return s.quota.Check(s.quotaUsage(ctx, actor, vus))
+	return s.quota.Check(s.quotaUsage(ctx, actor, project, vus))
 }
 
 // quotaSnapshot 给前端一份「当前用量 + 上限」。上限为 0 表示不限。
 // actor 非空时额外给「我的」两项：全局还剩多少是一回事，我还能不能再跑是另一回事。
-func (s *Server) quotaSnapshot(ctx context.Context, actor string) map[string]any {
-	u := s.quotaUsage(ctx, actor, 0)
+func (s *Server) quotaSnapshot(ctx context.Context, actor, project string) map[string]any {
+	u := s.quotaUsage(ctx, actor, project, 0)
 	out := map[string]any{
 		"active":    u.Active,
 		"maxActive": s.quota.MaxActive,
@@ -890,6 +911,17 @@ func (s *Server) quotaSnapshot(ctx context.Context, actor string) map[string]any
 		"maxDaily":  s.quota.MaxDaily,
 		"maxVUs":    s.quota.MaxVUs,
 		"perUser":   s.quota.Scoped(),
+
+		"perProject": s.quota.ProjectScoped(),
+	}
+	if project != "" {
+		out["project"] = project
+		out["projectUsage"] = map[string]any{
+			"active":    u.ProjectActive,
+			"maxActive": s.quota.MaxActivePerProject,
+			"today":     u.ProjectToday,
+			"maxDaily":  s.quota.MaxDailyPerProject,
+		}
 	}
 	if actor != "" {
 		out["actor"] = actor
@@ -911,7 +943,7 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		// 前端据此提示「还需要几个审批人」，别让人填一个就被拒。
 		"prodApprovals": s.policy.ProdApprovals,
 		// 配额现状给首页显示「进行中 1/4 · 今日 3/20」。
-		"quota": s.quotaSnapshot(r.Context(), actorOf(r)),
+		"quota": s.quotaSnapshot(r.Context(), actorOf(r), resolveProject(r)),
 		// 保留期按天给，0 表示永久保留；前端只在这条开了的时候显示。
 		"retention": map[string]int{
 			"runs":    int(s.retention.Runs.Hours() / 24),

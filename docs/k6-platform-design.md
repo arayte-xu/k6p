@@ -2813,3 +2813,187 @@ status=completed  shards=2
 73. **同一台机器跑两个 Agent 会抢端口。** 两个 Agent 都从 6565 起分配 k6 控制端口，
     第三个分片起来时撞上对方，k6 以 106 退出（不是 104）。`-port-base` 就是为了这个：
     本地复现集群行为时，两台 Agent 用 6600 / 6800。
+
+## 37. 按项目配额：一个人没超，一个项目超了
+
+### 37.1 问题：配额盯的是人，超支发生在项目上
+
+第 35 章加了按人配额：每人最多同时跑 1 个。逻辑上无懈可击——直到出现这样的现场：
+
+```
+09:31  alice 起 checkout 的压测   她的 1/1
+09:32  bob   起 checkout 的压测   他的 1/1
+09:33  carol 起 checkout 的压测   她的 1/1
+09:34  dave  起 checkout 的压测   他的 1/1
+```
+
+四个人，谁都没超自己的额度，全局 10 个也没满。但 checkout 这套环境上同时压着 4 份流量，
+被测服务被打挂，四个人各自的报告全是红的，然后一起去找「系统为什么这么慢」。
+
+按人配额管不住这件事，因为它数的是「谁」，而事故的量纲是「哪套系统」。
+真正的约束是：**一套环境同时只能被一个执行压**——再多，量出来的就不是它的性能了。
+
+### 37.2 项目从哪来：场景，不是请求头
+
+`scenario` 表本来就有 `project_id`（第 17 章加的内置默认 `default`），一直没有下游消费者。
+这一章把它接到执行和配额上，规则只有一条：
+
+> 执行的项目归属，由**场景**决定，发起时抄一份到 `test_run.project_id`。
+
+为什么不让客户端用 `X-K6P-Project` 头指定：
+
+- 头是发起人自己写的。写 `projectId: payment` 就能把 500 VU 记到支付团队头上，
+  账单和配额都错位，且事后查不出来——数据本身是「一致」的；
+- 抄一份而不是每次 join 场景：场景可以被改名、改项目，历史执行必须留在它发生时的项目里。
+  配额看的是历史事实，不是当下的配置。
+
+所以 `X-K6P-Project` 只做一件事：**读**。控制台切项目后，`GET /api/v1/policy` 回显该项目
+的用量（`projectUsage`），发起执行时这个头被完全忽略。
+
+```go
+// internal/api/handlers.go
+project := defaultStr(sc.ProjectID, "default")
+run := store.Run{ ..., ProjectID: project }   // 不读 resolveProject(r)
+```
+
+这条在 e2e 里是硬断言：拿 `X-K6P-Project: checkout` 去跑 `search` 的场景，
+落库仍然是 `search`、配额也按 `search` 算。
+
+### 37.3 存储：一列两个统计，和一个老库的坑
+
+```sql
+ALTER TABLE test_run ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX idx_run_project ON test_run(project_id, status);
+```
+
+`DEFAULT 'default'` 不是装饰：历史执行全部落到 `default` 项目，不会出现一堆 NULL 让
+`COUNT(*) WHERE project_id = ?` 静默漏掉它们。
+
+**坑在索引上。** 第一版把 `CREATE INDEX` 和建表语句写在一起（schema 串），结果老库直接红：
+
+```
+no such column: project_id
+```
+
+原因是 `migrate` 的顺序：先跑 schema 串（`CREATE TABLE IF NOT EXISTS` 对已存在的表什么都不做，
+但后面的 `CREATE INDEX` 会真的执行），此时列还没补上。`TestActorColumnOnOldDB` 用的是
+「有 actor、没有 project_id」的旧 schema，一跑就炸。
+
+修法：schema 串只放表；补列在 `migrate` 里；**索引建在所有补列之后**：
+
+```go
+// 补完列之后
+for _, q := range late {
+    db.Exec(q)   // CREATE INDEX idx_run_project ...
+}
+```
+
+顺序依赖不能靠注释约定，得让代码结构强制它——`late` 切片的存在本身就是那句注释。
+
+两个统计：
+
+| 函数 | 用途 | 实现 |
+| --- | --- | --- |
+| `CountActiveRunsByProject` | 同时跑着几个 | `WHERE project_id = ? AND status IN (非终态)` |
+| `CountRunsSinceByProject` | 今天开了几次 | 取 `created_at` 在 Go 侧比时间 |
+
+第二个不在 SQL 里比时间，是因为 `created_at` 存的是 RFC3339 字符串，SQLite 的字符串比较
+只对同格式同精度可靠；「今天」的边界是本地时区算出来的，交给 Go 更清楚。
+
+### 37.4 判定顺序：全局 → 项目 → 按人
+
+```go
+if l.MaxActive > 0 && u.Active >= l.MaxActive { ... }              // 全局
+if project != "" && l.MaxActivePerProject > 0 && ... { ... }        // 项目
+if l.MaxActivePerUser > 0 && ... { ... }                            // 按人
+```
+
+顺序不是随意的。配额拒绝的文案是给人看的，「为什么不行」必须指向真正稀缺的那个资源：
+
+- 全局满了 → 「平台额度用完了，等一个跑完」——这时候说「你今天跑了 1 个」毫无帮助；
+- 项目满了 → 「项目 checkout 已经有 1 个执行在跑（项目上限 1）…或调大 `K6P_MAX_ACTIVE_RUNS_PER_PROJECT`」；
+- 按人满了 → 「你已经有 1 个在跑…或调大 `K6P_MAX_ACTIVE_RUNS_PER_USER`」。
+
+反过来的顺序会给出「你的额度满了」这种错误指向，然后人去找管理员要更高的个人额度，
+而真正卡住他的是项目。**文案错误比没有文案更贵**，它会把人送去修错的东西。
+
+`project == ""` 时两条项目规则整段跳过：空项目名不是「一个叫空的租户」，
+它是「这次执行不属于任何项目」，拿它去数会把这些执行聚成一个隐形的巨型项目。
+
+### 37.5 接口与控制台
+
+```
+POST /api/v1/scenarios  {name, spec, projectId?}     // 缺省 default；更新时非空才覆盖
+POST /api/v1/runs       {scenarioId, shards}         // 项目从场景继承，忽略 X-K6P-Project
+GET  /api/v1/policy     X-K6P-Project: checkout      // 只读回显
+```
+
+`policy` 多出三个字段：
+
+```json
+{"quota": {"perProject": true, "project": "checkout",
+           "projectUsage": {"active": 1, "maxActive": 1, "today": 1, "maxDaily": 0}}}
+```
+
+`perProject` 单独给一个布尔，是因为 0 有两个意思——「不限」和「没配」。
+`maxActive: 0` 只有在 `perProject: false` 时才是「不限」，前端要靠这个标记决定画不画这张卡。
+
+控制台：
+
+- 顶栏「未选项目」按钮（`localStorage.k6p.project`），点一下 prompt 改名，`api()` 自动带
+  `X-K6P-Project`——切项目不用刷页面；
+- 场景编辑器的「项目」输入，默认 `default`，POST/PUT 都带上；
+- 概览配额卡在 `perProject && project` 时多两行「项目 checkout 进行中 0/1」「项目 checkout 今日 x/y」；
+- 执行详情页标题下 `run_xxx · 项目 checkout · bob`——翻旧报告时不用回查场景才知道这是哪套环境的数。
+
+### 37.6 实测
+
+`K6P_MAX_ACTIVE_RUNS=10 K6P_MAX_ACTIVE_RUNS_PER_PROJECT=1`，两个场景分属 checkout 与 search：
+
+```
+checkout scn=scn_4806a2d2ebec4d65 project=checkout
+search   scn=scn_22d25ffed74b7432 project=search
+
+bob  在 checkout  201  project=checkout actor=bob
+alice 在 checkout 429  项目 checkout 已经有 1 个执行在跑（项目上限 1），等一个跑完再发起；
+                       或调大 K6P_MAX_ACTIVE_RUNS_PER_PROJECT
+alice 在 search   201  project=search
+```
+
+alice 被挡的那一次，她自己的额度是 0/1——全局 10 个也空着 9 个。挡下她的只有项目这一条。
+
+`GET /policy`（`X-K6P-Project: checkout`）：
+
+```json
+{"perProject": true, "project": "checkout",
+ "projectUsage": {"active": 1, "maxActive": 1, "today": 1, "maxDaily": 0}}
+```
+
+执行页（`docs/assets/ui-project.png`）标题下直接写着 `run_c10621678579620d · 项目 checkout · bob`。
+
+### 37.7 边界
+
+- **项目不是一个独立的表。** 没有「项目」实体，没有成员、没有配额继承，`project_id` 只是个
+  字符串标签。真要做多租户（项目隔离的可见性、按项目的存储配额），得先有 `project` 表和
+  场景/执行的外键，那是另一章。
+- **配额是同时数，不是分时让。** 没有排队：「项目满了等 30 秒再试」全靠人。
+  排队需要调度器持有请求，而现在 `POST /runs` 是同步返回 201 的。
+- **日配额按自然日重置，没有滚动窗口。** 23:59 和 00:01 各跑满一次，等于两分钟内跑了 2 倍。
+  `MaxDailyPerProject` 默认 0（不限），真开着用的时候要注意这个边界。
+- **跨项目不共享机器预算。** 放置（第 36 章）只看 VU 与容量，不知道「这几片属于 checkout」，
+  所以两个项目可以同时把同一批 Agent 占满——项目配额限的是执行数，不是资源占用。
+
+### 37.8 踩坑
+
+74. **老库上新列，索引不能和新列一起写在建表串里。** `CREATE TABLE IF NOT EXISTS` 对已存在的表
+    是空操作，但同一串里的 `CREATE INDEX` 会真的执行——列还没补，索引先炸。补列、补索引、
+    补默认值必须按顺序排好，且由代码结构（`late` 切片）强制，不靠人记。
+75. **配额判定的顺序是文案的一部分。** 先查全局还是先查项目，决定了 429 里说的是哪个资源。
+    顺序错了不报错、不崩，只是把人指去修错的东西——这类 bug 只有读日志的人才能发现。
+76. **归属字段一律由服务端从可信来源推导。** 项目从场景继承，不从请求头取。请求头能改的不只是
+    显示，是配额账本：把它记到别人项目上，等于用别人的额度压自己的系统。
+77. **「不限」和「没配」必须是两个状态。** `0` 同时表示两者时，前端只能猜，猜错就是把
+    「不限」画成「已满 0/0」。加一个 `perProject` 布尔比让 UI 去推断便宜得多。
+78. **零宽字符能活过 `node --check`。** 写 `项目` 时混进一个 U+200B（零宽空格），JS 字符串合法、
+    页面看着一模一样、grep `项目` 也找不到它。定位方式是遍历字符找 `\u200b`。
+    写中文串之后跑一次「非常见字符扫描」比肉眼可靠。

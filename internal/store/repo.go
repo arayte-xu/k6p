@@ -114,7 +114,8 @@ func scanScenario(row interface{ Scan(...any) error }) (*Scenario, error) {
 // ---------------------------------------------------------------- run
 
 const runCols = `id, scenario_id, scenario_name, spec_json, status, mode, env, planned_vus, planned_rps,
-	agent_count, conclusion, baseline_run_id, triggered_by, actor, error, created_at, started_at, ended_at`
+	agent_count, conclusion, baseline_run_id, triggered_by, actor, error, created_at, started_at, ended_at,
+	project_id`
 
 // CreateRun 落一条执行记录。
 func (s *Store) CreateRun(ctx context.Context, r *Run) error {
@@ -133,11 +134,14 @@ func (s *Store) CreateRun(ctx context.Context, r *Run) error {
 	if r.Actor == "" {
 		r.Actor = "unknown"
 	}
+	if r.ProjectID == "" {
+		r.ProjectID = "default"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO test_run (`+runCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ScenarioID, r.ScenarioName, marshalJSON(r.Spec, "{}"), string(r.Status), r.Mode, r.Env,
 		r.PlannedVUs, r.PlannedRPS, r.AgentCount, r.Conclusion, r.BaselineRunID, r.TriggeredBy, r.Actor, r.Error,
-		timeString(r.CreatedAt), "", "")
+		timeString(r.CreatedAt), "", "", r.ProjectID)
 	if err != nil {
 		return fmt.Errorf("store: create run: %w", err)
 	}
@@ -261,7 +265,7 @@ func scanRun(row interface{ Scan(...any) error }) (*Run, error) {
 	)
 	err := row.Scan(&r.ID, &r.ScenarioID, &r.ScenarioName, &specJSON, &status, &r.Mode, &r.Env,
 		&r.PlannedVUs, &r.PlannedRPS, &r.AgentCount, &r.Conclusion, &r.BaselineRunID, &r.TriggeredBy, &r.Actor,
-		&r.Error, &created, &started, &ended)
+		&r.Error, &created, &started, &ended, &r.ProjectID)
 	if err != nil {
 		return nil, err
 	}
@@ -533,6 +537,42 @@ func (s *Store) CountRunsSince(ctx context.Context, since time.Time) (int, error
 			return 0, fmt.Errorf("store: count runs since: %w", err)
 		}
 		if t := parseTime(s); t != nil && !t.Before(since) {
+			n++
+		}
+	}
+	return n, rows.Err()
+}
+
+// CountActiveRunsByProject 数一个项目当前有几个执行在跑。
+func (s *Store) CountActiveRunsByProject(ctx context.Context, project string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM test_run WHERE project_id=? AND status NOT IN ('completed','failed','sync_failed','aborted','orphaned')`,
+		project).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store: count active runs by project: %w", err)
+	}
+	return n, nil
+}
+
+// CountRunsSinceByProject 数一个项目从某时刻起发起过几次。
+//
+// 和按人那条一样读出来在 Go 侧比时间：created_at 是 RFC3339 字符串，
+// 库里直接比字符串会被时区偏移坑到（+08:00 的 "2026-12-09T09:00" 排在 Z 的后面）。
+func (s *Store) CountRunsSinceByProject(ctx context.Context, project string, since time.Time) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT created_at FROM test_run WHERE project_id=?`, project)
+	if err != nil {
+		return 0, fmt.Errorf("store: count runs since by project: %w", err)
+	}
+	defer rows.Close()
+
+	n := 0
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return 0, fmt.Errorf("store: count runs since by project: %w", err)
+		}
+		if parsed := parseTime(t); parsed != nil && !parsed.Before(since) {
 			n++
 		}
 	}

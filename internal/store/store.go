@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS test_run (
     -- actor 是「谁发起的」：与人手点、cron、CLI 无关，是人的身份。
     -- 按人配额和执行归属都靠它，老库由 migrate 补列。
     actor            TEXT NOT NULL DEFAULT 'unknown',
+    -- project 是「这次执行算在哪个项目头上」：从场景继承，按项目配额靠它。
+    project_id       TEXT NOT NULL DEFAULT 'default',
     error            TEXT NOT NULL DEFAULT '',
     created_at       TEXT NOT NULL,
     started_at       TEXT NOT NULL DEFAULT '',
@@ -203,6 +205,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	added := map[string][]string{
 		"test_run": {
 			`actor TEXT NOT NULL DEFAULT 'unknown'`,
+			`project_id TEXT NOT NULL DEFAULT 'default'`,
 		},
 		"test_run_shard": {
 			`pid INTEGER NOT NULL DEFAULT 0`,
@@ -222,6 +225,16 @@ func (s *Store) migrate(ctx context.Context) error {
 			if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+col); err != nil {
 				return fmt.Errorf("store: add column %s.%s: %w", table, name, err)
 			}
+		}
+	}
+	// 建在补列之后的索引：老库还没 project_id 时先建会报「no such column」，
+	// 而 schema 里的索引在同一条 Exec 里建，老库上必然失败。
+	late := []string{
+		`CREATE INDEX IF NOT EXISTS idx_run_project ON test_run(project_id, created_at DESC)`,
+	}
+	for _, stmt := range late {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: migrate: %w", err)
 		}
 	}
 	return nil

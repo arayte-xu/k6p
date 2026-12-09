@@ -65,6 +65,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 配额 | ✅ | 全局三条 + **按人**两条（进行中 / 当天），越界 429 且不落库、提示带变量名；默认不限 |
 | 执行归属 | ✅ | 每条执行记 `actor`（`X-K6P-Actor` / `K6P_ACTOR` / 调度器），列表显示发起人；老库自动补列 |
 | 分片放置 | ✅ | 按各机容量（`-max-vu` → 核数×40 → 200）分配，大分片先落；超容量只告警不拒绝 |
+| 按项目配额 | ✅ | 一套环境同时只压一个执行；项目从场景继承，请求头改不了账 |
 | 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 定时执行 | ✅ | 五字段 cron 到点自动发起，与人手发起同一套准入/配额/落库；生产目标不许定时 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
@@ -159,6 +160,8 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_MAX_DAILY_RUNS` | 当天发起的执行数上限，默认 0（不限） |
 | `K6P_MAX_VUS_PER_RUN` | 单次执行的总 VU 上限，默认 0（不限） |
 | `K6P_MAX_ACTIVE_RUNS_PER_USER` | **同一个人**同时进行中的执行数上限，默认 0（不限） |
+| `K6P_MAX_ACTIVE_RUNS_PER_PROJECT` | **同一个项目**同时进行中的执行数上限，默认 0（不限） |
+| `K6P_MAX_DAILY_RUNS_PER_PROJECT` | 同一个项目每天能发起的次数，默认 0（不限） |
 | `K6P_MAX_DAILY_RUNS_PER_USER` | **同一个人**当天发起的执行数上限，默认 0（不限） |
 | `K6P_ACTOR` | CLI 的默认发起人（没传 `-requester` 时用它），也是执行归属人 |
 | `K6P_RETAIN_RUN_DAYS` | 终态执行（含分片 / 洞察 / 时间线）保留天数，默认 0（永久） |
@@ -737,6 +740,35 @@ level=WARN msg="placement over capacity" want_vus=8 capacity_vus=6
 分片起不来时的错误也换了：以前只有 `exit status 104`（不查手册看不出是脚本配置错，106 才是端口占用），
 现在带上 k6 自己说的话——`exit status 104: … the number of VUs must be more than 0`。
 
+## 一个人没超，一个项目超了：配额得看项目
+
+按人配额上线后，现场出现了另一种超额：alice、bob、carol、dave 各起一次 checkout 的压测，
+每个人都是 1/1 之内，全局 10 个只用了 4 个——但 checkout 这套环境上同时压着 4 份流量，
+被打挂，四个人的报告一起变红，然后一起问「系统为什么这么慢」。
+
+这个量纲不是「谁」，是「哪套系统」。所以配额多了一层 **按项目**：
+
+```bash
+K6P_MAX_ACTIVE_RUNS=10 K6P_MAX_ACTIVE_RUNS_PER_PROJECT=1 \
+  ./bin/k6p-server -addr :8080 -db k6p.db -work runs
+```
+
+```
+bob   起 checkout  -> 201  project=checkout
+alice 起 checkout  -> 429  项目 checkout 已经有 1 个执行在跑（项目上限 1），等一个跑完再发起；
+                           或调大 K6P_MAX_ACTIVE_RUNS_PER_PROJECT
+alice 起 search    -> 201  project=search      # 换个项目就放行
+```
+
+项目归属**只看场景**（右侧场景编辑器里的「项目」输入，缺省 `default`），发起时抄一份进
+`test_run.project_id`。`X-K6P-Project` 头只用于**读**：顶栏切项目后，概览的配额卡变成
+「项目 checkout 进行中 1/1」，发起执行时这个头被完全忽略——否则谁都能把 500 VU 记到别人项目上。
+
+![按项目配额](docs/assets/ui-project.png)
+
+判定顺序是 **全局 → 项目 → 按人**，因为 429 里说的必须是真正稀缺的那个资源。
+反过来的顺序会告诉 alice「你的额度满了」，她去找管理员加个人额度，而卡住她的是项目。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -793,13 +825,13 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，36 章）](docs/k6-platform-design.md)
+- [设计方案（完整，37 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、**按项目**的多租户配额（按人已有，见上文「额度算在谁头上」）、放置看带宽与内存（现在只看 VU）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、真正的多租户（项目实体与可见性隔离；按人/按项目配额已有）、放置看带宽与内存（现在只看 VU）
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

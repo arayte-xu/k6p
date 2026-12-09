@@ -50,6 +50,11 @@ type Scenario struct {
 	Tags        map[string]string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+
+	// RevisionActor / RevisionNote 只用于写修订记录，不落在 scenario 表里：
+	// 场景要有「谁在什么时候改成什么样」，而归属信息属于修订，不属于脚本本身。
+	RevisionActor string
+	RevisionNote  string
 }
 
 // Run 是一次执行。Spec 是发起时的快照，改场景不影响历史执行。

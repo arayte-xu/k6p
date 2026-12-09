@@ -51,6 +51,8 @@ type scenarioRequest struct {
 	// ProjectID 决定这个场景的执行算在谁头上。不填就是 default——
 	// 单团队部署不该被要求先想清楚多租户。
 	ProjectID string `json:"projectId,omitempty"`
+	// Note 是这次保存的一句话说明，进修订记录。只对 update 有意义。
+	Note string `json:"note,omitempty"`
 }
 
 func (s *Server) listScenarios(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +91,7 @@ func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
 
 	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode),
 		ProjectID: defaultStr(req.ProjectID, "default")}
+	sc.RevisionActor = resolveActor(r, "")
 	if sc.Mode == "" {
 		sc.Mode = string(model.ModeLoad)
 	}
@@ -144,6 +147,9 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 	existing.Spec = req.Spec
 	existing.Tags = req.Tags
 	existing.Mode = string(req.Spec.Mode)
+	// 谁改的、为什么改：修订记录里这两列比脚本 diff 更常被问起。
+	existing.RevisionActor = resolveActor(r, "")
+	existing.RevisionNote = req.Note
 	if req.ProjectID != "" {
 		existing.ProjectID = req.ProjectID
 	}

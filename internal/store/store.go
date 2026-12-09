@@ -196,6 +196,19 @@ CREATE TABLE IF NOT EXISTS schedule (
 CREATE INDEX IF NOT EXISTS idx_schedule_next ON schedule(enabled, next_run_at);
 -- project 是把「哪套系统」变成可查对象的目录表。场景与执行仍然只存字符串 project_id：
 -- 项目改名不该改历史，项目被引用了就不许删（删除保护在 API 层查用量）。
+-- 场景修订：每次保存留一份完整快照。改了什么可以两份算 diff，
+-- 但「当时完整的脚本是什么样」只能靠快照。
+CREATE TABLE IF NOT EXISTS scenario_revision (
+    scenario_id TEXT NOT NULL,
+    rev         INTEGER NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    spec_json   TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT '',
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    PRIMARY KEY (scenario_id, rev)
+);
+
 CREATE TABLE IF NOT EXISTS project (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL DEFAULT '',

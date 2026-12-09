@@ -79,6 +79,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/scenarios/{id}/compile", s.compileScenario)
 	mux.HandleFunc("POST /api/v1/scenarios/{id}/validate", s.validateScenario)
 	mux.HandleFunc("GET /api/v1/scenarios/{id}/trend", s.scenarioTrend)
+	// 修订历史：改过的脚本要能查「谁在什么时候改成了什么样」。
+	mux.HandleFunc("GET /api/v1/scenarios/{id}/revisions", s.listScenarioRevisions)
+	mux.HandleFunc("GET /api/v1/scenarios/{id}/revisions/{rev}", s.getScenarioRevision)
 	mux.HandleFunc("POST /api/v1/validate", s.validateSpecBody)
 	mux.HandleFunc("POST /api/v1/compile", s.compileSpecBody)
 	mux.HandleFunc("GET /api/v1/templates", s.listTemplates)

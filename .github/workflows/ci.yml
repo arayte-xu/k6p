@@ -971,3 +971,84 @@ jobs:
 
           kill "$WAL2_PID" "$WAL_SITE" || true
           echo "samples wal e2e ok"
+      - name: 改过的脚本，得留下改之前的版本
+        run: |
+          # 场景只有「当前状态」的时候，问三个问题都答不上：
+          # 谁改的？改了什么？上周三那次执行用的到底是哪版脚本？
+          # 现在每次保存都在同一个事务里留一份完整快照，两版之间算结构化 diff。
+          ./bin/k6p-server -addr :18116 -db /tmp/k6p-rev.db -work /tmp/runs-rev -max-shards 4 \
+              > /tmp/rev-server.log 2>&1 &
+          REV_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18116/healthz >/dev/null && break; sleep 0.5; done
+
+          mkspec() {  # $1=vus $2=duration $3=path $4=p95
+            jq -n --argjson vus "$1" --arg dur "$2" --arg path "$3" --argjson p95 "$4" \
+              '{version:1,name:"修订链路",target:{baseUrl:"http://127.0.0.1:18116",env:"local"},
+                load:{model:"constant-vus",vus:$vus,duration:$dur},
+                flow:[{id:"q",method:"GET",path:$path,checks:[{name:"200",expr:"r.status === 200"}]}],
+                slo:{p95:$p95,errorRate:0.01}}'
+          }
+
+          mkspec 2 5s /healthz 500 > /tmp/rev-s1.json
+          jq -n --slurpfile s /tmp/rev-s1.json '{name:"修订链路", spec:$s[0]}' > /tmp/rev-c.json
+          curl -sf -X POST -H 'Content-Type: application/json' -H 'X-K6P-Actor: alice' \
+               --data-binary @/tmp/rev-c.json http://127.0.0.1:18116/api/v1/scenarios > /tmp/rev-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/rev-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/rev-scn.out)
+          echo "scenario=$SCN"
+
+          # 第二版：改了路径与负载，bob 带一句说明。
+          mkspec 8 5s /api/v1/scenarios 800 > /tmp/rev-s2.json
+          jq -n --slurpfile s /tmp/rev-s2.json \
+             '{name:"修订链路", spec:$s[0], note:"压到 8 VU，换成列表接口"}' > /tmp/rev-u2.json
+          curl -sf -X PUT -H 'Content-Type: application/json' -H 'X-K6P-Actor: bob' \
+               --data-binary @/tmp/rev-u2.json "http://127.0.0.1:18116/api/v1/scenarios/$SCN" > /dev/null || {
+            echo "::error::第二次保存失败"; exit 1; }
+
+          # 第三版：只把时长拉长。
+          mkspec 8 30s /api/v1/scenarios 800 > /tmp/rev-s3.json
+          jq -n --slurpfile s /tmp/rev-s3.json \
+             '{name:"修订链路", spec:$s[0], note:"拉长到 30s 看长稳"}' > /tmp/rev-u3.json
+          curl -sf -X PUT -H 'Content-Type: application/json' -H 'X-K6P-Actor: alice' \
+               --data-binary @/tmp/rev-u3.json "http://127.0.0.1:18116/api/v1/scenarios/$SCN" > /dev/null || {
+            echo "::error::第三次保存失败"; exit 1; }
+
+          curl -sf "http://127.0.0.1:18116/api/v1/scenarios/$SCN/revisions" > /tmp/rev-list.json || {
+            echo "::error::读修订列表失败"; exit 1; }
+          jq -c '.revisions[] | {rev, actor, note, summary}' /tmp/rev-list.json
+          test "$(jq '.revisions | length' /tmp/rev-list.json)" = "3" || {
+            echo "::error::应有 3 版（新建 + 两次保存）"; exit 1; }
+          test "$(jq -r '.revisions[0].rev' /tmp/rev-list.json)" = "3" || {
+            echo "::error::最新一版应是 v3"; exit 1; }
+          test "$(jq -r '.revisions[0].actor' /tmp/rev-list.json)" = "alice" || {
+            echo "::error::第三版应记 alice"; exit 1; }
+          test "$(jq -r '.revisions[1].actor' /tmp/rev-list.json)" = "bob" || {
+            echo "::error::第二版应记 bob"; exit 1; }
+          test "$(jq -r '.revisions[1].note' /tmp/rev-list.json)" = "压到 8 VU，换成列表接口" || {
+            echo "::error::第二版的说明没存下来"; exit 1; }
+          # 第一版是起点，没有「相对上一版」的差异。
+          test "$(jq -r '.revisions[2].summary' /tmp/rev-list.json)" = "起点" || {
+            echo "::error::第一版应标记为起点"; exit 1; }
+
+          # v2 相对 v1 的差异必须真的指向改动过的字段，而不是「整份不同」。
+          test "$(jq '[.revisions[1].changes[] | select(.path=="load.vus" and .new=="8")] | length' /tmp/rev-list.json)" = "1" || {
+            echo "::error::v2 的差异里没有 load.vus 8"; jq -c '.revisions[1].changes' /tmp/rev-list.json; exit 1; }
+          test "$(jq '[.revisions[1].changes[] | select(.path=="flow[0].path")] | length' /tmp/rev-list.json)" = "1" || {
+            echo "::error::v2 的差异里没有 flow[0].path"; exit 1; }
+          test "$(jq '[.revisions[0].changes[] | select(.path=="load.duration" and .new=="\"30s\"")] | length' /tmp/rev-list.json)" = "1" || {
+            echo "::error::v3 的差异里没有 load.duration 30s"; jq -c '.revisions[0].changes' /tmp/rev-list.json; exit 1; }
+
+          # 快照要是快照：v1 全文里的 vus 仍然是 2，不会被后来的修改覆盖。
+          curl -sf "http://127.0.0.1:18116/api/v1/scenarios/$SCN/revisions/1" > /tmp/rev-v1.json || {
+            echo "::error::读 v1 失败"; exit 1; }
+          test "$(jq -r '.revision.Spec.Load.VUs // .revision.Spec.load.vus' /tmp/rev-v1.json)" = "2" || {
+            echo "::error::v1 应还是 2 VU（快照被覆盖了）"; jq -c '.revision.Spec' /tmp/rev-v1.json; exit 1; }
+
+          # 不存在的版本 / 不存在的场景都是 404，不能拿最后一版糊弄。
+          test "$(curl -o /dev/null -s -w '%{http_code}' "http://127.0.0.1:18116/api/v1/scenarios/$SCN/revisions/99")" = "404" || {
+            echo "::error::不存在的版本应 404"; exit 1; }
+          test "$(curl -o /dev/null -s -w '%{http_code}' "http://127.0.0.1:18116/api/v1/scenarios/scn_nope/revisions")" = "404" || {
+            echo "::error::不存在的场景应 404"; exit 1; }
+
+          kill "$REV_PID" || true
+          echo "scenario revisions e2e ok"

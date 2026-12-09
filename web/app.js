@@ -213,6 +213,75 @@ async function route(view, id) {
 
 /* ------------------------------------------------------------------ 概览 */
 
+// 场景修订历史：改过的脚本要能回答「谁在什么时候改成了什么样」。
+//
+// 列表只给摘要（改了 4 处：load 2、flow 2），差异按需展开——
+// 一个跑了几十个版本的脚本，全展开是一屏骂人。
+async function loadScenarioRevisions(scenarioId) {
+  const box = document.getElementById('revisions');
+  if (!box) return;
+  let data;
+  try {
+    data = await api('/api/v1/scenarios/' + encodeURIComponent(scenarioId) + '/revisions');
+  } catch (e) {
+    box.innerHTML = `<div class="card">修订历史读取失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const revs = data.revisions || [];
+  if (!revs.length) {
+    box.innerHTML = '<div class="card"><h3>修订历史</h3><div class="muted">还没有修订记录。</div></div>';
+    return;
+  }
+
+  // 最新一版的差异默认展开：人打开这一页，十有八九想知道「刚才那次改了什么」。
+  const openRev = (revs.find((r) => (r.changes || []).length) || {}).rev;
+  const rows = revs.map((r) => {
+    const n = (r.changes || []).length;
+    const hidden = r.rev === openRev ? '' : 'display:none';
+    return `<tr>
+      <td>v${r.rev}</td>
+      <td title="${esc(r.createdAt)}">${esc(timeAgo(r.createdAt))}</td>
+      <td>${esc(r.actor || '-')}</td>
+      <td>${esc(r.note || '')}</td>
+      <td>${esc(r.summary || '')}</td>
+      <td>${n ? `<button class="btn" data-rev="${r.rev}">看差异</button>` : '<span class="muted">起点</span>'}</td>
+    </tr>
+    <tr id="rev-diff-${r.rev}" style="${hidden}"><td colspan="6">${diffTable(r.changes)}</td></tr>`;
+  }).join('');
+
+  box.innerHTML = `<div class="card">
+    <h3>修订历史 <span class="tag">${revs.length} 版</span></h3>
+    <div class="muted">每次保存都留一份完整快照，所以「上周那次跑的是哪版脚本」问得清。</div>
+    <table style="margin-top:12px">
+      <thead><tr><th>版本</th><th>时间</th><th>人</th><th>说明</th><th>变化</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+
+  box.querySelectorAll('button[data-rev]').forEach((b) => {
+    b.onclick = () => {
+      const row = document.getElementById('rev-diff-' + b.dataset.rev);
+      if (!row) return;
+      row.style.display = row.style.display === 'none' ? '' : 'none';
+    };
+  });
+}
+
+// diffTable 把结构差异画成三色表：绿加、红减、黄改。
+function diffTable(changes) {
+  if (!changes || !changes.length) return '<div class="muted">没有差异。</div>';
+  const color = { added: '#0a7', removed: '#c33', changed: '#b70' };
+  const label = { added: '新增', removed: '删除', changed: '修改' };
+  return `<table>
+    <thead><tr><th style="width:40%">位置</th><th>旧值</th><th>新值</th></tr></thead>
+    <tbody>${changes.map((c) => `<tr>
+      <td><code>${esc(c.path)}</code> <span class="tag" style="color:${color[c.kind] || '#666'}">${label[c.kind] || esc(c.kind)}</span></td>
+      <td class="muted">${c.old === undefined ? '-' : esc(c.old)}</td>
+      <td>${c.new === undefined ? '-' : esc(c.new)}</td>
+    </tr>`).join('')}</tbody>
+  </table>`;
+}
+
 // 场景历史趋势：单次报告看「这次行不行」，趋势看「一路在变差还是就这一次抖了」。
 async function loadScenarioTrend(scenarioId) {
   const box = document.getElementById('trend');
@@ -585,9 +654,13 @@ async function renderScenarioEditor(id) {
     </div>
     <div id="preflight"></div>
     ${scenario ? `<div id="trend" style="margin-top:16px"></div>` : ''}
+    ${scenario ? `<div id="revisions" style="margin-top:16px"></div>` : ''}
   `;
 
-  if (scenario) loadScenarioTrend(scenario.ID);
+  if (scenario) {
+    loadScenarioTrend(scenario.ID);
+    loadScenarioRevisions(scenario.ID);
+  }
 
   const hint = document.getElementById('hint');
   const preview = document.getElementById('preview');

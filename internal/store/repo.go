@@ -35,28 +35,50 @@ func (s *Store) CreateScenario(ctx context.Context, sc *Scenario) error {
 	if sc.Mode == "" {
 		sc.Mode = string(sc.Spec.Mode)
 	}
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin create scenario: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO scenario (`+scenarioCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
 		sc.ID, sc.ProjectID, sc.Name, marshalJSON(sc.Spec, "{}"), sc.SpecVersion, sc.Mode,
-		marshalJSON(sc.Tags, "{}"), timeString(sc.CreatedAt), timeString(sc.UpdatedAt))
-	if err != nil {
+		marshalJSON(sc.Tags, "{}"), timeString(sc.CreatedAt), timeString(sc.UpdatedAt)); err != nil {
 		return fmt.Errorf("store: create scenario: %w", err)
 	}
-	return nil
+	// 新建也记一版：否则第一次修改就没有可比的基线。
+	if err := recordRevisionTx(ctx, tx, sc, sc.RevisionActor, sc.RevisionNote); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // UpdateScenario 覆盖场景内容并递增版本号。
 func (s *Store) UpdateScenario(ctx context.Context, sc *Scenario) error {
 	sc.SpecVersion++
 	sc.UpdatedAt = time.Now().UTC()
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin update scenario: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx,
 		`UPDATE scenario SET name=?, spec_json=?, spec_version=?, mode=?, tags_json=?, updated_at=? WHERE id=?`,
 		sc.Name, marshalJSON(sc.Spec, "{}"), sc.SpecVersion, sc.Mode, marshalJSON(sc.Tags, "{}"),
 		timeString(sc.UpdatedAt), sc.ID)
 	if err != nil {
 		return fmt.Errorf("store: update scenario: %w", err)
 	}
-	return nil
+	if n, _ := res.RowsAffected(); n == 0 {
+		// 不存在的场景不能留下孤儿修订（那是「改了一个不存在的东西」的痕迹）。
+		return ErrNotFound
+	}
+	if err := recordRevisionTx(ctx, tx, sc, sc.RevisionActor, sc.RevisionNote); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // GetScenario 按 ID 取场景。

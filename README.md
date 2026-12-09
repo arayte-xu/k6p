@@ -64,7 +64,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 采样重建 | ✅ | 摘要缺失（被中止 / 控制面被杀）时用实时采样推算 KPI，全链路标「估算」且不参与判定 |
 | 配额 | ✅ | 全局三条 + **按人**两条（进行中 / 当天），越界 429 且不落库、提示带变量名；默认不限 |
 | 执行归属 | ✅ | 每条执行记 `actor`（`X-K6P-Actor` / `K6P_ACTOR` / 调度器），列表显示发起人；老库自动补列 |
-| 分片放置 | ✅ | 按各机容量（`-max-vu` → 核数×40 → 200）分配，大分片先落；超容量只告警不拒绝 |
+| 分片放置 | ✅ | 按 VU / 带宽 / 内存三维容量分配，取最紧那一维打分；超容量只告警不拒绝 |
 | 按项目配额 | ✅ | 一套环境同时只压一个执行；项目从场景继承，请求头改不了账 |
 | 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 定时执行 | ✅ | 五字段 cron 到点自动发起，与人手发起同一套准入/配额/落库；生产目标不许定时 |
@@ -162,6 +162,8 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 | `K6P_MAX_ACTIVE_RUNS_PER_USER` | **同一个人**同时进行中的执行数上限，默认 0（不限） |
 | `K6P_MAX_ACTIVE_RUNS_PER_PROJECT` | **同一个项目**同时进行中的执行数上限，默认 0（不限） |
 | `K6P_MAX_DAILY_RUNS_PER_PROJECT` | 同一个项目每天能发起的次数，默认 0（不限） |
+| `K6P_PLACE_RESP_KB` | 放置时按多大的响应体估带宽，默认 10（KB）；压大文件必须调 |
+| `K6P_PLACE_MEM_PER_VU_MB` | 放置时每个 VU 占多少内存，默认 3（MB） |
 | `K6P_MAX_DAILY_RUNS_PER_USER` | **同一个人**当天发起的执行数上限，默认 0（不限） |
 | `K6P_ACTOR` | CLI 的默认发起人（没传 `-requester` 时用它），也是执行归属人 |
 | `K6P_RETAIN_RUN_DAYS` | 终态执行（含分片 / 洞察 / 时间线）保留天数，默认 0（永久） |
@@ -769,6 +771,49 @@ alice 起 search    -> 201  project=search      # 换个项目就放行
 判定顺序是 **全局 → 项目 → 按人**，因为 429 里说的必须是真正稀缺的那个资源。
 反过来的顺序会告诉 alice「你的额度满了」，她去找管理员加个人额度，而卡住她的是项目。
 
+## VU 一样多，网卡差五十倍：容量是三个数
+
+上一节把「轮转」换成了「按 VU 容量分」。但 VU 也不是唯一的预算：同一个 8 VU 的场景，
+压 200 字节的 `/healthz` 和压 200KB 的视频，压测机先耗尽的东西完全不同——
+前者是 CPU，后者是网卡。内存同理，一台 32GB 的机器塞 4800 个 VU，k6 会先被 OOM 干掉，
+现象是「这次执行少了一片」，报告里什么都不说。
+
+所以容量从一个数变成三个，放置按**最紧的那一维**打分：
+
+| 维度 | 容量 | 从哪来 |
+| --- | --- | --- |
+| VU | `-max-vu` → 核数×40 → 200 | Agent 启动参数 |
+| 带宽 | `-net-mbps × 125000 × 60%` | 同上（默认 1000Mbps） |
+| 内存 | 系统总内存 × 80% | Agent 自己探测，或 `-max-mem-mb` |
+
+```bash
+# 两台机器 VU 一样、网卡差 50 倍，压 200KB 的响应体
+K6P_PLACE_RESP_KB=200 ./bin/k6p-server -agents "narrow=http://10.0.0.11:9090,wide=http://10.0.0.12:9090"
+./bin/k6p-agent -id narrow -max-vu 8 -net-mbps 20
+./bin/k6p-agent -id wide   -max-vu 8 -net-mbps 1000
+```
+
+```
+placement="narrow=1/2VU wide=3/6VU"          # 只看 VU 会是 2:2
+detail="narrow=2VU vu=25% net=55% mem=0%; wide=6VU vu=75% net=3% mem=0%"
+```
+
+把响应体按 20MB 估，两条网卡都装不下，告警会说清是哪一维：
+
+```
+placement="wide=4/8VU!"
+detail="wide=8VU vu=100% net=437% mem=0%"
+WARN placement over capacity dimension=net want=327680000 capacity=76500000
+```
+
+![大响应下的落点](docs/assets/ui-net.png)
+
+一句话解释为什么是「最紧那一维」而不是三维平均：网卡 95%、CPU 1% 的机器，
+平均之后看起来还有一半余量，于是再放一片就把它压爆了。**能承受多少由最缺的那样东西决定。**
+
+需求侧三个参数都可覆盖：`K6P_PLACE_RESP_KB`（响应体大小）、`K6P_PLACE_MEM_PER_VU_MB`（每 VU 内存），
+每 VU 的 RPS 则由场景的 rate 或 thinkTime 推。估不准的代价是放置偏一点，不会拒绝执行。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -825,13 +870,13 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，37 章）](docs/k6-platform-design.md)
+- [设计方案（完整，38 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、真正的多租户（项目实体与可见性隔离；按人/按项目配额已有）、放置看带宽与内存（现在只看 VU）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、真正的多租户（项目实体与可见性隔离；按人/按项目配额已有）
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

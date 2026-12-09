@@ -123,35 +123,64 @@ jobs:
             exit 1
           fi
 
-      - name: 控制面被杀之后，报告应由采样重建（不是全 0）
+      - name: 起第二个控制面并发起一次 60 秒的压测
         run: |
+          set -x
           ./bin/k6p-server -addr :18090 -db /tmp/k6p-est.db -work /tmp/runs-est > /tmp/est-server.log 2>&1 &
-          SRV=$!
-          sleep 2
+          echo $! > /tmp/est-server.pid
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18090/healthz >/dev/null && break; sleep 0.5; done
           jq -n '{version:1,name:"采样重建",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
                   load:{model:"constant-vus",vus:2,duration:"60s"},
                   flow:[{id:"root",method:"GET",path:"/"}],
-                  thresholds:[{metric:"http_req_duration",stat:"p(95)",op:"<",value:3000}]}' > /tmp/est-spece.json
-          jq -n --slurpfile s /tmp/est-spece.json '{name:"采样重建", spec:$s[0]}' > /tmp/est-scn.json
-          SCN=$(curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/est-scn.json \
-                http://127.0.0.1:18090/api/v1/scenarios | jq -r .id)
-          RUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
-                -d "{\"scenarioId\":\"$SCN\",\"shards\":1}" \
-                http://127.0.0.1:18090/api/v1/runs | jq -r .id)
-          echo "run=$RUN"
-          sleep 15
-          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/timeline" > /tmp/est-tl.json
-          test "$(jq '.points | length' /tmp/est-tl.json)" -ge 2
-          # 直接杀进程，模拟控制面被 kill -9
-          kill -9 $SRV
-          sleep 2
+                  thresholds:[{metric:"http_req_duration",stat:"p(95)",op:"<",value:3000}]}' > /tmp/est-spec.json
+          jq -n --slurpfile s /tmp/est-spec.json '{name:"采样重建", spec:$s[0]}' > /tmp/est-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/est-scn.json \
+               http://127.0.0.1:18090/api/v1/scenarios > /tmp/est-scn-resp.json || {
+            echo "::error::建场景失败"; cat /tmp/est-scn-resp.json /tmp/est-server.log; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/est-scn-resp.json)
+          curl -sf -X POST -H 'Content-Type: application/json' \
+               -d "{\"scenarioId\":\"$SCN\",\"shards\":1}" \
+               http://127.0.0.1:18090/api/v1/runs > /tmp/est-run-start.json || {
+            echo "::error::发起失败"; cat /tmp/est-run-start.json /tmp/est-server.log; exit 1; }
+          jq -r '.ID // .id' /tmp/est-run-start.json > /tmp/est-runid.txt
+          echo "run=$(cat /tmp/est-runid.txt)"
+          # 等它真的跑起来（出现采样）再继续，别把启动时间当成运行时间
+          for i in $(seq 1 40); do
+            PTS=$(curl -sf "http://127.0.0.1:18090/api/v1/runs/$(cat /tmp/est-runid.txt)/timeline" | jq '.points | length' 2>/dev/null || echo 0)
+            [ "${PTS:-0}" -ge 2 ] && break
+            sleep 1
+          done
+          echo "采样点数=$PTS"
+
+      - name: 采样应该已经落库
+        run: |
+          RUN=$(cat /tmp/est-runid.txt)
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/timeline" > /tmp/est-tl.json || {
+            echo "::error::拿不到时间线"; cat /tmp/est-server.log; exit 1; }
+          jq -c '.points | length' /tmp/est-tl.json
+          test "$(jq '.points | length' /tmp/est-tl.json)" -ge 2 || {
+            echo "::error::采样点不足 2 个"; jq -c '.points' /tmp/est-tl.json; cat /tmp/est-server.log; exit 1; }
+
+      - name: kill -9 控制面后重启，执行应标成 orphaned
+        run: |
+          RUN=$(cat /tmp/est-runid.txt)
+          kill -9 "$(cat /tmp/est-server.pid)"
+          sleep 3
           ./bin/k6p-server -addr :18090 -db /tmp/k6p-est.db -work /tmp/runs-est >> /tmp/est-server.log 2>&1 &
-          sleep 4
-          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN" > /tmp/est-run.json
-          test "$(jq -r .run.Status /tmp/est-run.json)" = "orphaned"
-          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/report" > /tmp/est-rep.json
-          jq '{conclusion,headline,estimated:.aggregate.estimated,requests:.aggregate.requests,note:.aggregate.estimateNote}' /tmp/est-rep.json
-          test "$(jq -r .aggregate.estimated /tmp/est-rep.json)" = "true"
-          test "$(jq -r .aggregate.requests /tmp/est-rep.json)" -gt 0
-          test "$(jq -r .conclusion /tmp/est-rep.json)" = "doubtful"
-          test "$(jq -r '.thresholds[0].note' /tmp/est-rep.json)" = "估算，不参与判定"
+          for i in $(seq 1 40); do curl -sf http://127.0.0.1:18090/healthz >/dev/null && break; sleep 0.5; done
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN" > /tmp/est-run.json || {
+            echo "::error::重启后拿不到执行"; cat /tmp/est-server.log; exit 1; }
+          jq -r .run.Status /tmp/est-run.json
+          test "$(jq -r .run.Status /tmp/est-run.json)" = "orphaned" || {
+            echo "::error::执行没有被标成 orphaned"; jq -c .run /tmp/est-run.json; cat /tmp/est-server.log; exit 1; }
+
+      - name: 报告应由采样重建，而不是全 0
+        run: |
+          RUN=$(cat /tmp/est-runid.txt)
+          curl -sf "http://127.0.0.1:18090/api/v1/runs/$RUN/report" > /tmp/est-rep.json || {
+            echo "::error::拿不到报告"; cat /tmp/est-server.log; exit 1; }
+          jq -c '{conclusion,headline,estimated:.aggregate.estimated,requests:.aggregate.requests,note:.aggregate.estimateNote,th:(.thresholds[0].note)}' /tmp/est-rep.json
+          test "$(jq -r .aggregate.estimated /tmp/est-rep.json)" = "true" || { echo "::error::报告没有被标成估算"; exit 1; }
+          test "$(jq -r .aggregate.requests /tmp/est-rep.json)" -gt 0 || { echo "::error::重建出来的请求数是 0"; exit 1; }
+          test "$(jq -r .conclusion /tmp/est-rep.json)" = "doubtful" || { echo "::error::估算却给了结论"; exit 1; }
+          test "$(jq -r '.thresholds[0].note' /tmp/est-rep.json)" = "估算，不参与判定" || { echo "::error::阈值没有标成不参与判定"; exit 1; }

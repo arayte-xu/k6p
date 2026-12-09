@@ -575,9 +575,11 @@ func (o *Orchestrator) closeWAL(ctx context.Context, runID string) {
 	if !ok || w == nil {
 		return
 	}
+	// 收尾这条日志无条件打：n=0 也是结论（「这批点已经被 5 秒节拍带走了」），
+	// 只在 n>0 时打会让「跑完但没日志」和「收尾没执行」看起来一样。
 	if n, err := w.Flush(ctx, o.store, runID); err != nil {
 		o.log().Warn("engine: final samples flush", "run", runID, "err", err)
-	} else if n > 0 {
+	} else {
 		o.log().Info("engine: samples flushed at finish", "run", runID, "points", n)
 	}
 	_ = w.Close()

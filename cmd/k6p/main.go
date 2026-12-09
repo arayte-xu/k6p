@@ -251,6 +251,7 @@ func cmdRun(args []string) int {
 	if samples, err := st.ListSamples(ctx, run.ID); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
+		rep.ChangePoint = report.BuildChangePoint(samples)
 	}
 
 	if *asJSON {
@@ -333,6 +334,15 @@ func printReport(rep *report.Report) {
 			fmt.Printf("  %-24s 请求 %-8d p95 %-8.0fms 错误率 %.2f%%\n",
 				s.Name, s.Requests, s.P95, s.ErrorRate*100)
 		}
+	}
+
+	// 长测才有这两段：稳定性和拐点都只在采样够多时才有意义。
+	if sk := rep.Soak; sk != nil && sk.Enabled {
+		fmt.Println()
+		fmt.Printf("长稳: %s\n", sk.Summary)
+	}
+	if cp := rep.ChangePoint; cp != nil {
+		fmt.Printf("拐点: %s\n", cp.Summary)
 	}
 	fmt.Println()
 }

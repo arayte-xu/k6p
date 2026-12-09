@@ -402,6 +402,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
+		rep.ChangePoint = report.BuildChangePoint(samples)
 	}
 	writeJSON(w, http.StatusOK, rep)
 }
@@ -527,6 +528,7 @@ func (s *Server) exportReport(w http.ResponseWriter, r *http.Request) {
 	if samples, err := s.store.ListSamples(r.Context(), id); err == nil {
 		rep.Observe = report.BuildObserve(samples, run.Spec.Observe)
 		rep.Soak = report.BuildSoak(samples, rep.DurationMs)
+		rep.ChangePoint = report.BuildChangePoint(samples)
 	}
 
 	if r.URL.Query().Get("format") == "json" {

@@ -13,6 +13,7 @@ const state = {
   agents: [],
   current: null,      // 当前执行详情
   series: [],         // 实时曲线数据点
+  changePoint: null,  // p95 时间线上的拐点（报告给出后标到曲线上）
   es: null,           // EventSource
 };
 
@@ -501,6 +502,7 @@ async function renderRunDetail(id) {
 
   state.current = data.run;
   state.series = [];
+  state.changePoint = null;
 
   app.innerHTML = `
     <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -700,6 +702,27 @@ function drawChart() {
   ctx.setLineDash([4, 4]);
   ctx.stroke();
   ctx.setLineDash([]);
+
+  // 拐点：在曲线上标一条竖线，省得对着一条斜坡猜「哪一分钟开始变慢」。
+  const cp = state.changePoint;
+  if (cp && cp.index > 0 && cp.index < data.length) {
+    const cx = x(cp.index);
+    ctx.strokeStyle = 'rgba(210,153,34,.85)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, h);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const label = `${cp.shiftPct >= 0 ? '+' : ''}${(cp.shiftPct * 100).toFixed(0)}%`;
+    ctx.font = '12px ui-monospace, monospace';
+    ctx.fillStyle = '#d29922';
+    const tw = ctx.measureText(label).width;
+    const lx = Math.min(Math.max(cx + 6, 4), w - tw - 8);
+    ctx.fillText(label, lx, 14);
+  }
 }
 
 async function loadReport(runId) {
@@ -712,6 +735,11 @@ async function loadReport(runId) {
       api('/api/v1/runs/' + encodeURIComponent(runId) + '/compare').catch(() => null),
     ]);
     renderReport(box, rep, cmp);
+    // 拐点标到曲线上：报告先出还是采样先回放都能标上。
+    if (rep.changePoint) {
+      state.changePoint = rep.changePoint;
+      drawChart();
+    }
     // 终态执行的实时卡片没有 SSE 喂数据，用聚合值回填，避免满屏「-」。
     fillLiveKPI(rep.aggregate || {});
   } catch (e) {
@@ -824,6 +852,30 @@ function renderSoak(sk) {
     </div>`;
 }
 
+// renderChangePoint 独立成卡：短测（< 5 分钟）没有 soak，但拐点 1 分钟就能判出来。
+function renderChangePoint(cp) {
+  if (!cp) return '';
+  const up = cp.shiftPct >= 0;
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">拐点 <span class="tag ${up ? 'fail' : 'pass'}">${up ? '开始变慢' : '开始恢复'}</span></h3>
+        <span class="muted" style="font-size:12px">在压力曲线上标为橙色竖线</span>
+      </div>
+      <div style="margin-bottom:10px">${esc(cp.summary || '')}</div>
+      <table>
+        <thead><tr><th>出现时刻</th><th>拐点前 p95</th><th>拐点后 p95</th><th>变化</th><th>t 统计量</th></tr></thead>
+        <tbody><tr>
+          <td class="num">${fmt(cp.atSec, 0)} s</td>
+          <td class="num">${fmt(cp.beforeP95, 1)} ms</td>
+          <td class="num">${fmt(cp.afterP95, 1)} ms</td>
+          <td class="num">${up ? '+' : ''}${(cp.shiftPct * 100).toFixed(0)}%</td>
+          <td class="num">${cp.tStat.toFixed(1)}</td>
+        </tr></tbody>
+      </table>
+    </div>`;
+}
+
 function drawObserveChart(ob) {
   const canvas = document.getElementById('obs-chart');
   if (!canvas || !ob || !ob.enabled) return;
@@ -910,6 +962,7 @@ function renderReport(box, rep, cmp) {
 
     ${renderObserve(rep.observe)}
     ${renderSoak(rep.soak)}
+    ${renderChangePoint(rep.changePoint)}
 
     <div class="grid cols-2">
       <div class="card">

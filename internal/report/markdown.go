@@ -103,6 +103,12 @@ func Markdown(r *Report, cmp *Comparison) string {
 			sk.DriftPct*100, sk.SlopeMsPerMin, sk.CV)
 	}
 
+	// 拐点：soak 说「变差了」，拐点说「从什么时候开始变差」。
+	if cp := r.ChangePoint; cp != nil {
+		fmt.Fprintf(&b, "**拐点**：%s（拐点前 %.1f ms / 后 %.1f ms，t=%.1f）\n\n",
+			cp.Summary, cp.BeforeP95, cp.AfterP95, cp.TStat)
+	}
+
 	// 服务端观测：有数据才写，没采到就不占篇幅。
 	if o := r.Observe; o != nil && o.Enabled {
 		b.WriteString("### 被测系统观测\n\n")

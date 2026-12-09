@@ -40,7 +40,9 @@ type Report struct {
 	// Observe 是被测系统侧的观测段，没配置或没采到数据时为 nil。
 	Observe *ObserveReport `json:"observe,omitempty"`
 	// Soak 只在执行足够长（≥5 分钟且有足够采样点）时出现。
-	Soak        *SoakReport `json:"soak,omitempty"`
+	Soak *SoakReport `json:"soak,omitempty"`
+	// ChangePoint 是 p95 时间线上最显著的拐点，没有显著拐点时不出现。
+	ChangePoint *ChangePoint `json:"changePoint,omitempty"`
 	GeneratedAt time.Time   `json:"generatedAt"`
 }
 

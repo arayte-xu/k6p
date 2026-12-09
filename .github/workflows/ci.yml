@@ -652,3 +652,120 @@ jobs:
 
           kill "$NN2_PID" "$NW2_PID" "$NET_PID" "$BIG_PID" || true
           echo "bandwidth placement e2e ok"
+      - name: 项目不是一个字符串，是一个能查的对象
+        run: |
+          # projectId 以前只是场景上的一个标签：拼错一个字母就凭空多一个项目，
+          # 而且没有任何地方能看出「checkout 有几个场景、今天跑了几次」。
+          # 这一步验目录能建、能自动登记、能统计、能挡住误删。
+          mkdir -p /tmp/k6p-dir-site
+          echo '<html><body>project dir</body></html>' > /tmp/k6p-dir-site/index.html
+          python3 -m http.server 18086 --directory /tmp/k6p-dir-site > /tmp/k6p-dir-site.log 2>&1 &
+          SITE_PID=$!
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:18086/index.html -o /dev/null && break; sleep 0.5; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18086/index.html)" = "200" || {
+            echo "::error::项目目录测试站点没起来"; exit 1; }
+
+          K6P_MAX_ACTIVE_RUNS_PER_PROJECT=2 ./bin/k6p-server -addr :18110 -db /tmp/k6p-dir.db -work /tmp/runs-dir > /tmp/dir-server.log 2>&1 &
+          DIR_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18110/healthz >/dev/null && break; sleep 0.5; done
+
+          # 一启动就该有 default：所有没填项目的场景与执行都落在它名下。
+          test "$(curl -sf http://127.0.0.1:18110/api/v1/projects | jq 'length')" = "1" || {
+            echo "::error::启动时目录里应只有 default"; cat /tmp/dir-server.log; exit 1; }
+          test "$(curl -sf http://127.0.0.1:18110/api/v1/projects | jq -r '.[0].ID')" = "default" || {
+            echo "::error::default 应排在列表最前"; exit 1; }
+
+          C1=$(curl -s -o /tmp/dir-c1.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+               -d '{"id":"checkout","name":"结算链路","description":"下单到支付"}' \
+               http://127.0.0.1:18110/api/v1/projects)
+          cat /tmp/dir-c1.json; echo
+          test "$C1" = "201" || { echo "::error::建项目应 201（$C1）"; exit 1; }
+          test "$(jq -r '.Name' /tmp/dir-c1.json)" = "结算链路" || { echo "::error::显示名没存住"; exit 1; }
+
+          # 重名是冲突，不能静默覆盖别人的项目。
+          C2=$(curl -s -o /tmp/dir-c2.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+               -d '{"id":"checkout"}' http://127.0.0.1:18110/api/v1/projects)
+          cat /tmp/dir-c2.json; echo
+          test "$C2" = "409" || { echo "::error::重名应 409（$C2）"; exit 1; }
+          grep -q '已存在' /tmp/dir-c2.json || { echo "::error::重名提示不清楚"; exit 1; }
+
+          # id 会出现在 URL、日志和告警文案里，带空格读不通。
+          C3=$(curl -s -o /tmp/dir-c3.json -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+               -d '{"id":"a b"}' http://127.0.0.1:18110/api/v1/projects)
+          cat /tmp/dir-c3.json; echo
+          test "$C3" = "400" || { echo "::error::非法 id 应 400（$C3）"; exit 1; }
+
+          # 场景第一次引用一个没建过的项目：自动登记进目录，不逼人先建项目。
+          jq -n '{version:1,name:"搜索冒烟",target:{baseUrl:"http://127.0.0.1:18086",env:"local"},
+                  load:{model:"constant-vus",vus:1,duration:"1s"},
+                  flow:[{id:"root",method:"GET",path:"/index.html"}],
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/dir-spec.json
+          jq -n --slurpfile s /tmp/dir-spec.json '{name:"搜索冒烟", projectId:"search", spec:$s[0]}' > /tmp/dir-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/dir-scn.json \
+               http://127.0.0.1:18110/api/v1/scenarios > /tmp/dir-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/dir-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/dir-scn.out)
+          test "$SCN" != "null" || { echo "::error::场景没建成"; exit 1; }
+
+          RUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                -d "{\"scenarioId\":\"$SCN\",\"shards\":1}" \
+                http://127.0.0.1:18110/api/v1/runs | jq -r '.ID // .id')
+          for i in $(seq 1 90); do
+            curl -sf "http://127.0.0.1:18110/api/v1/runs/$RUN" > /tmp/dir-run.json
+            ST=$(jq -r '.run.Status' /tmp/dir-run.json)
+            case "$ST" in completed|failed|canceled) break;; esac
+            sleep 1
+          done
+          test "$ST" = "completed" || { echo "::error::执行没跑完（$ST）"; jq -c '.run.Error' /tmp/dir-run.json; exit 1; }
+
+          curl -sf http://127.0.0.1:18110/api/v1/projects > /tmp/dir-list.json
+          jq -c '.[] | {id:.ID,name:.Name,scenarios,runs,active,today,maxActive,underQuota}' /tmp/dir-list.json
+          test "$(jq -r '[.[] | select(.ID=="search")] | length' /tmp/dir-list.json)" = "1" || {
+            echo "::error::场景引用的项目没自动登记"; exit 1; }
+          test "$(jq -r '.[] | select(.ID=="search") | .scenarios' /tmp/dir-list.json)" = "1" || {
+            echo "::error::场景数不对"; exit 1; }
+          test "$(jq -r '.[] | select(.ID=="search") | .runs' /tmp/dir-list.json)" = "1" || {
+            echo "::error::执行数不对"; exit 1; }
+          test "$(jq -r '.[] | select(.ID=="search") | .today' /tmp/dir-list.json)" = "1" || {
+            echo "::error::今天的执行数不对（自然日口径）"; exit 1; }
+          # 配额上限要能在视图里读到，前端才画得出「进行中 0/2」。
+          test "$(jq -r '.[] | select(.ID=="search") | .maxActive' /tmp/dir-list.json)" = "2" || {
+            echo "::error::项目视图没带配额上限"; exit 1; }
+          test "$(jq -r '.[] | select(.ID=="search") | .underQuota' /tmp/dir-list.json)" = "true" || {
+            echo "::error::underQuota 没标出来"; exit 1; }
+
+          # 单项目视图：看一个项目不用拉全表。
+          curl -sf http://127.0.0.1:18110/api/v1/projects/search > /tmp/dir-one.json
+          test "$(jq -r '.Name' /tmp/dir-one.json)" = "search" || { echo "::error::单项目视图不对"; cat /tmp/dir-one.json; exit 1; }
+
+          # 改名不动用量。
+          curl -sf -X PUT -H 'Content-Type: application/json' -d '{"name":"搜索服务"}' \
+               http://127.0.0.1:18110/api/v1/projects/search > /tmp/dir-upd.json
+          test "$(jq -r '.Name' /tmp/dir-upd.json)" = "搜索服务" || { echo "::error::改名失败"; exit 1; }
+          test "$(jq -r '.runs' /tmp/dir-upd.json)" = "1" || { echo "::error::改名把用量弄丢了"; exit 1; }
+
+          # 还有引用就不许删：删了下次一引用又自动建回来，等于没删。
+          D1=$(curl -s -o /tmp/dir-d1.json -w '%{http_code}' -X DELETE http://127.0.0.1:18110/api/v1/projects/search)
+          cat /tmp/dir-d1.json; echo
+          test "$D1" = "409" || { echo "::error::删有引用的项目应 409（$D1）"; exit 1; }
+          grep -q '1 个场景、1 条执行' /tmp/dir-d1.json || { echo "::error::删除提示没报数量"; exit 1; }
+
+          # 空项目能删。
+          D2=$(curl -s -o /tmp/dir-d2.json -w '%{http_code}' -X DELETE http://127.0.0.1:18110/api/v1/projects/checkout)
+          test "$D2" = "200" || { echo "::error::删空项目应 200（$D2）"; cat /tmp/dir-d2.json; exit 1; }
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18110/api/v1/projects/checkout)" = "404" || {
+            echo "::error::删掉的项目还能查到"; exit 1; }
+
+          # default 是兜底归属，删了没填项目的场景就无处安放。
+          D3=$(curl -s -o /tmp/dir-d3.json -w '%{http_code}' -X DELETE http://127.0.0.1:18110/api/v1/projects/default)
+          cat /tmp/dir-d3.json; echo
+          test "$D3" = "409" || { echo "::error::删 default 应 409（$D3）"; exit 1; }
+
+          curl -sf http://127.0.0.1:18110/api/v1/audit > /tmp/dir-audit.json
+          test "$(jq '[.[] | select(.Action=="project.create")] | length' /tmp/dir-audit.json)" -ge 1 || {
+            echo "::error::建项目没有审计"; exit 1; }
+          test "$(jq '[.[] | select(.Action=="project.delete")] | length' /tmp/dir-audit.json)" -ge 1 || {
+            echo "::error::删项目没有审计"; exit 1; }
+
+          kill "$DIR_PID" "$SITE_PID" || true
+          echo "project directory e2e ok"

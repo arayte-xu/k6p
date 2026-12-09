@@ -194,6 +194,15 @@ CREATE TABLE IF NOT EXISTS schedule (
     created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_next ON schedule(enabled, next_run_at);
+-- project 是把「哪套系统」变成可查对象的目录表。场景与执行仍然只存字符串 project_id：
+-- 项目改名不该改历史，项目被引用了就不许删（删除保护在 API 层查用量）。
+CREATE TABLE IF NOT EXISTS project (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

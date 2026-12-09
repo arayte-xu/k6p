@@ -206,6 +206,7 @@ async function route(view, id) {
   if (view === 'runs') return renderRuns();
   if (view === 'run') return renderRunDetail(id);
   if (view === 'agents') return renderAgents();
+  if (view === 'projects') return renderProjects();
   if (view === 'schedules') return renderSchedules();
   renderDash();
 }
@@ -1431,6 +1432,125 @@ async function renderAgents() {
 
 // 定时执行：每行一条规则。这里不做「人性化 cron」，只在下一次触发时间上给人看真话——
 // 「每天 3:00」写错了表达式，下一次触发时间会立刻暴露出来。
+/* ------------------------------------------------------------------ 项目 */
+
+// 项目页回答的是「这套系统在我们这儿是个什么东西」：
+// 有几个场景、一共跑过多少次、今天还剩多少额度。
+// 它不是权限表——没有成员、没有可见性，这一层只做归属与用量。
+async function renderProjects() {
+  app.innerHTML = `<div class="muted">加载中…</div>`;
+  let list = [];
+  try {
+    list = await api('/api/v1/projects');
+  } catch (e) {
+    app.innerHTML = `<div class="card">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
+  const cur = project();
+  const bar = (used, max) => {
+    if (!max) return '<span class="muted">不限</span>';
+    const cls = used >= max ? 'fail' : used / max >= 0.8 ? 'doubtful' : 'pass';
+    return `<span class="tag ${cls}">${used}/${max}</span>`;
+  };
+
+  app.innerHTML = `
+    <div class="card">
+      <h3>新建项目</h3>
+      <div class="row">
+        <input id="pj-id" class="mono" placeholder="id，例如 checkout" style="width:200px">
+        <input id="pj-name" placeholder="显示名（可空，默认同 id）" style="width:260px">
+        <input id="pj-desc" placeholder="备注（可空）" style="width:260px">
+        <button class="btn" id="pj-create">创建</button>
+        <span class="muted">id 只能用字母、数字与 - _ .；建好后场景里填同名 id 就归到这儿。</span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>项目（${list.length}）</h3>
+      ${list.length === 0 ? `<div class="muted">目录是空的——先建一个，或者在场景里填个项目 id，它会自动登记。</div>` : `
+      <table>
+        <thead><tr><th>项目</th><th>显示名</th><th>场景</th><th>执行</th><th>今天</th><th>进行中</th><th>配额</th><th></th></tr></thead>
+        <tbody>
+          ${list.map(p => `
+            <tr>
+              <td class="mono">${esc(p.ID)}${p.ID === cur ? ' <span class="tag pass">当前</span>' : ''}</td>
+              <td>${esc(p.Name || '')}</td>
+              <td class="num"><a href="#/scenarios">${fmt(p.scenarios)}</a></td>
+              <td class="num">${fmt(p.runs)}</td>
+              <td class="num">${fmt(p.today)}</td>
+              <td class="num">${bar(p.active, p.maxActive)}</td>
+              <td>${p.underQuota ? bar(p.today, p.maxDaily) : '<span class="muted">未配置</span>'}</td>
+              <td class="row">
+                <button class="btn" data-use="${esc(p.ID)}">切到</button>
+                <button class="btn" data-rename="${esc(p.ID)}">改名</button>
+                ${p.ID === 'default' ? '' : `<button class="btn" data-del="${esc(p.ID)}">删除</button>`}
+              </td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`}
+      <div class="muted" style="margin-top:10px;font-size:12px">
+        「今天」按自然日零点算，和日配额同一个口径。删除只允许空项目——有场景或执行还引用它时删不掉，
+        否则下次一引用又会自动建回来。
+      </div>
+    </div>
+  `;
+
+  const create = document.getElementById('pj-create');
+  if (create) {
+    create.onclick = async () => {
+      const id = document.getElementById('pj-id').value.trim();
+      if (!id) return;
+      try {
+        await api('/api/v1/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            id,
+            name: document.getElementById('pj-name').value.trim(),
+            description: document.getElementById('pj-desc').value.trim(),
+          }),
+        });
+        renderProjects();
+      } catch (e) {
+        alert('创建失败：' + e.message);
+      }
+    };
+  }
+
+  app.querySelectorAll('[data-use]').forEach(b => {
+    b.onclick = () => {
+      localStorage.setItem('k6p.project', b.dataset.use);
+      renderProjects();
+    };
+  });
+  app.querySelectorAll('[data-rename]').forEach(b => {
+    b.onclick = async () => {
+      const id = b.dataset.rename;
+      const name = prompt('显示名', id);
+      if (name === null) return;
+      try {
+        await api('/api/v1/projects/' + encodeURIComponent(id), {
+          method: 'PUT', body: JSON.stringify({ name }),
+        });
+        renderProjects();
+      } catch (e) {
+        alert('改名失败：' + e.message);
+      }
+    };
+  });
+  app.querySelectorAll('[data-del]').forEach(b => {
+    b.onclick = async () => {
+      const id = b.dataset.del;
+      if (!confirm(`删除项目 ${id}？`)) return;
+      try {
+        await api('/api/v1/projects/' + encodeURIComponent(id), { method: 'DELETE' });
+        if (project() === id) localStorage.removeItem('k6p.project');
+        renderProjects();
+      } catch (e) {
+        alert('删除失败：' + e.message);
+      }
+    };
+  });
+}
+
 async function renderSchedules() {
   app.innerHTML = `<div class="muted">加载中…</div>`;
   let list = [], scenarios = [];

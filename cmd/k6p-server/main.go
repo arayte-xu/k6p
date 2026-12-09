@@ -82,6 +82,11 @@ func main() {
 		}
 	}
 
+	// default 必须先存在：它是所有没指定项目的场景与执行的归属。
+	if err := st.EnsureProject(ctx, store.DefaultProjectID); err != nil {
+		log.Warn("ensure default project", "err", err)
+	}
+
 	orch := engine.New(st, k6Path, *workDir, *maxShards)
 
 	// 有远程 Agent 时，分片按容量下发；否则全部落在本机进程。

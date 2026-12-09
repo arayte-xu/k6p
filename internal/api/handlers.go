@@ -92,6 +92,11 @@ func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
 	if sc.Mode == "" {
 		sc.Mode = string(model.ModeLoad)
 	}
+	// 项目是个被引用的标签：第一次出现时先登记进目录，否则「项目」页永远只有 default。
+	if err := s.store.EnsureProject(r.Context(), sc.ProjectID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if err := s.store.CreateScenario(r.Context(), sc); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -143,6 +148,12 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 		existing.ProjectID = req.ProjectID
 	}
 
+	if existing.ProjectID != "" {
+		if err := s.store.EnsureProject(r.Context(), existing.ProjectID); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if err := s.store.UpdateScenario(r.Context(), existing); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

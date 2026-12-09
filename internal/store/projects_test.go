@@ -101,3 +101,43 @@ func TestProjectRepo(t *testing.T) {
 		t.Fatalf("重复删 = %v，应 ErrNotFound", err)
 	}
 }
+
+// TestLastCompletedRun 放置回填只认「跑完了」的那次：熔断停下的那次不能当基准。
+func TestLastCompletedRun(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	sc := &Scenario{Name: "大响应", ProjectID: "default"}
+	if err := s.CreateScenario(ctx, sc); err != nil {
+		t.Fatalf("create scenario: %v", err)
+	}
+
+	if r, err := s.LastCompletedRun(ctx, sc.ID); err != nil || r != nil {
+		t.Fatalf("没有执行时应返回 nil，得到 %+v %v", r, err)
+	}
+
+	// 先完成一次，再中止一次：返回的必须是已完成的那次，不是时间更新的那次。
+	if err := s.CreateRun(ctx, &Run{ID: "run_ok", ScenarioID: sc.ID, PlannedVUs: 4, Status: RunRunning}); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if err := s.SetRunStatus(ctx, "run_ok", RunCompleted, ""); err != nil {
+		t.Fatalf("set status: %v", err)
+	}
+	if err := s.CreateRun(ctx, &Run{ID: "run_abort", ScenarioID: sc.ID, PlannedVUs: 4, Status: RunRunning}); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	if err := s.SetRunStatus(ctx, "run_abort", RunAborted, "熔断"); err != nil {
+		t.Fatalf("set status: %v", err)
+	}
+
+	got, err := s.LastCompletedRun(ctx, sc.ID)
+	if err != nil {
+		t.Fatalf("last completed: %v", err)
+	}
+	if got == nil || got.ID != "run_ok" {
+		t.Fatalf("应返回已完成的 run_ok，得到 %+v", got)
+	}
+	if got.PlannedVUs != 4 {
+		t.Fatalf("VU 数 = %d，应 4", got.PlannedVUs)
+	}
+}

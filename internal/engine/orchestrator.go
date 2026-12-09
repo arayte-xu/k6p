@@ -314,8 +314,20 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	for i, sp := range plan.Shards {
 		shardVUs[i] = shardPlanVUs(sp)
 	}
-	// 需求侧：一个 VU 要花多少带宽与内存。估不出来就退回只看 VU。
-	demand := placeDemand(&run.Spec, plan)
+	// 需求侧：一个 VU 要花多少带宽与内存。
+	// 同场景跑过就先量一遍（响应体多大、每 VU 发多少请求），量不到再退回估算。
+	measured := o.lastMeasure(ctx, run.ScenarioID)
+	envKB := 0.0
+	if v := strings.TrimSpace(os.Getenv("K6P_PLACE_RESP_KB")); v != "" {
+		envKB = envFloat("K6P_PLACE_RESP_KB", 0)
+	}
+	demand, demandNote := resolveDemand(demandInput{
+		Spec:       &run.Spec,
+		Plan:       plan,
+		Measured:   measured,
+		EnvRespKB:  envKB,
+		MemMBPerVU: envFloat("K6P_PLACE_MEM_PER_VU_MB", 3),
+	})
 	place := PlaceDemand(shardVUs, targets, demand)
 	if len(targets) > 0 {
 		o.log().Info("shards placed", "run", run.ID, "shards", len(plan.Shards),
@@ -323,7 +335,8 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 		if !demand.Empty() {
 			o.log().Info("placement detail", "run", run.ID,
 				"detail", PlacementDetail(place, shardVUs, targets, demand),
-				"per_vu_bytes", int(demand.BytesPerSecPerVU), "per_vu_mem_mb", demand.MemMBPerVU)
+				"per_vu_bytes", int(demand.BytesPerSecPerVU), "per_vu_mem_mb", demand.MemMBPerVU,
+				"source", demandNote)
 		}
 		for _, ov := range PlacementOverloads(shardVUs, targets, demand) {
 			msg := "placement over capacity"
@@ -915,28 +928,22 @@ func clampShards(want, plannedVUs, maxShards int) int {
 // placeDemand 估算「一个 VU 每秒吃掉多少带宽、占多少内存」。
 //
 // 三个来源，从准到糙：
-//   - 每个 VU 的 RPS：arrival-rate 场景有显式 rate，直接除；constant-vus 只能假设 1 次/秒；
-//   - 响应体大小：发起前不知道，默认 10KB（和 EstimateCapacity 同一个口径），
-//     可用 K6P_PLACE_RESP_KB 覆盖——压大文件下载的场景必须覆盖，否则放置会低估带宽十倍；
-//   - 每个 VU 的内存：默认 3MB 是 k6 跑简单链路时的经验值，可用 K6P_PLACE_MEM_PER_VU_MB 覆盖。
+//   - 每个 VU 的 RPS：arrival-rate 场景有显式 rate，直接除；有实测就用实测；
+//     constant-vus 且从没跑过只能假设 1 次/秒；
+//   - 响应体大小：同场景上一次已完成执行的 data_received / http_reqs 就是实测值；
+//     显式配了 K6P_PLACE_RESP_KB 时以配置为准（人要覆盖一个估错的历史执行）；
+//     两者都没有才用默认 10KB（和 EstimateCapacity 同一个口径）；
+//   - 每个 VU 的内存：只能给默认 3MB（k6 跑简单链路的经验值），
+//     可用 K6P_PLACE_MEM_PER_VU_MB 覆盖——内存占多少和脚本复杂度强相关，量不出来。
 //
 // 乘 2 是因为一条请求的字节数要算两遍：请求头出去、响应体回来。
 func placeDemand(spec *model.Spec, plan *Plan) Demand {
-	d := Demand{}
-	rpsPerVU := 1.0
-	if plan != nil && plan.TotalRPS > 0 && plan.TotalVUs > 0 {
-		rpsPerVU = float64(plan.TotalRPS) / float64(plan.TotalVUs)
-	} else if spec != nil && spec.Load.ThinkTime != nil {
-		think := float64(spec.Load.ThinkTime.Min)
-		if think <= 0 {
-			think = 1
-		}
-		rpsPerVU = 1 / (think + 0.2)
-	}
-	respKB := envFloat("K6P_PLACE_RESP_KB", 10)
-	memPerVU := envFloat("K6P_PLACE_MEM_PER_VU_MB", 3)
-	d.BytesPerSecPerVU = rpsPerVU * respKB * 1024 * 2
-	d.MemMBPerVU = memPerVU
+	d, _ := resolveDemand(demandInput{
+		Spec:       spec,
+		Plan:       plan,
+		EnvRespKB:  envFloat("K6P_PLACE_RESP_KB", 0),
+		MemMBPerVU: envFloat("K6P_PLACE_MEM_PER_VU_MB", 3),
+	})
 	return d
 }
 

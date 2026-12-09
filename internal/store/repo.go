@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -152,6 +153,26 @@ func (s *Store) CreateRun(ctx context.Context, r *Run) error {
 func (s *Store) GetRun(ctx context.Context, id string) (*Run, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+runCols+` FROM test_run WHERE id=?`, id)
 	return scanRun(row)
+}
+
+// LastCompletedRun 取某场景最近一次「跑完了」的执行。
+//
+// 放置回填用它：有一次完整的实测，就能把「一个请求多大」从猜变成量。
+// 只看 completed——aborted 是熔断停下的，那次跑的是逐渐变坏的负载，
+// 拿它回填会把下一次的带宽需求高估成异常值。
+func (s *Store) LastCompletedRun(ctx context.Context, scenarioID string) (*Run, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+runCols+` FROM test_run
+		 WHERE scenario_id = ? AND status = ?
+		 ORDER BY created_at DESC LIMIT 1`, scenarioID, string(RunCompleted))
+	r, err := scanRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: last completed run: %w", err)
+	}
+	return r, nil
 }
 
 // ListRuns 列出执行，可按场景过滤。

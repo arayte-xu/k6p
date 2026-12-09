@@ -769,3 +769,109 @@ jobs:
 
           kill "$DIR_PID" "$SITE_PID" || true
           echo "project directory e2e ok"
+      - name: 第二场用第一场量出来的字节数
+        run: |
+          # 响应体多大，发起前没人知道：默认按 10KB 估，压大文件时低估 20 倍。
+          # 但跑过一次之后就不是猜了——data_received / http_reqs 就是实测的每请求字节数。
+          # 这一步跑同一个场景两次：第一场按默认值估（2:2 平分），第二场用第一场的实测（窄机一片都不接）。
+          mkdir -p /tmp/k6p-meas
+          head -c 200000 /dev/zero | tr '\0' 'x' > /tmp/k6p-meas/big.bin
+          python3 -m http.server 18089 --directory /tmp/k6p-meas > /tmp/k6p-meas.log 2>&1 &
+          MEAS_SITE=$!
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:18089/big.bin -o /dev/null && break; sleep 0.5; done
+
+          # 注意：这里故意不设 K6P_PLACE_RESP_KB。显式配置永远优先于实测，设了就测不到回填。
+          ./bin/k6p-server -addr :18112 -db /tmp/k6p-meas.db -work /tmp/runs-meas \
+              -max-shards 8 -agents "narrow=http://127.0.0.1:19194,wide=http://127.0.0.1:19195" \
+              > /tmp/meas-server.log 2>&1 &
+          MEAS_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18112/healthz >/dev/null && break; sleep 0.5; done
+          ./bin/k6p-agent -addr :19194 -server http://127.0.0.1:18112 -id narrow \
+              -max-vu 8 -net-mbps 20 -port-base 7100 > /tmp/meas-narrow.log 2>&1 &
+          MN_PID=$!
+          ./bin/k6p-agent -addr :19195 -server http://127.0.0.1:18112 -id wide \
+              -max-vu 8 -net-mbps 1000 -port-base 7200 > /tmp/meas-wide.log 2>&1 &
+          MW_PID=$!
+          for i in $(seq 1 30); do
+            test "$(curl -sf http://127.0.0.1:18112/api/v1/agents | jq 'length')" = "2" && break
+            sleep 0.5
+          done
+
+          jq -n '{version:1,name:"大文件下载",target:{baseUrl:"http://127.0.0.1:18089",env:"local"},
+                  load:{model:"constant-vus",vus:8,duration:"5s"},
+                  flow:[{id:"big",method:"GET",path:"/big.bin",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/meas-spec.json
+          jq -n --slurpfile s /tmp/meas-spec.json '{name:"大文件下载", spec:$s[0]}' > /tmp/meas-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/meas-scn.json \
+               http://127.0.0.1:18112/api/v1/scenarios > /tmp/meas-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/meas-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/meas-scn.out)
+
+          runonce() {
+            RID=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                  -d "{\"scenarioId\":\"$SCN\",\"shards\":4}" \
+                  http://127.0.0.1:18112/api/v1/runs | jq -r '.ID // .id')
+            for i in $(seq 1 90); do
+              curl -sf "http://127.0.0.1:18112/api/v1/runs/$RID" > /tmp/meas-run.json
+              ST=$(jq -r '.run.Status' /tmp/meas-run.json)
+              case "$ST" in completed|failed|canceled) break;; esac
+              sleep 1
+            done
+            test "$ST" = "completed" || {
+              echo "::error::执行没跑完（$ST）"; jq -c '.run.Error' /tmp/meas-run.json; exit 1; }
+            echo "$RID"
+          }
+
+          # 第一场：没有历史，只能按默认 10KB 估 —— 带宽不构成约束，按 VU 平分 2:2。
+          R1=$(runonce)
+          echo "run1=$R1"
+          grep -q 'resp=10240B(default)' /tmp/meas-server.log || {
+            echo "::error::第一场应按默认值估（resp=10240B(default)）"; grep 'placement detail' /tmp/meas-server.log; exit 1; }
+          P1=$(grep 'shards placed' /tmp/meas-server.log | head -1)
+          echo "$P1"
+          test "$(jq '[.shards[] | select(.AgentID=="narrow")] | length' /tmp/meas-run.json)" = "2" || {
+            echo "::error::第一场应按 VU 平分（narrow 2 片）"; exit 1; }
+
+          # 第二场：用第一场量出来的每请求字节数 —— 200KB 的响应让 20Mbps 的机器一片都接不住。
+          R2=$(runonce)
+          echo "run2=$R2"
+          grep -q "measured $R1" /tmp/meas-server.log || {
+            echo "::error::第二场没有用第一场的实测（日志里找不到 measured $R1）"
+            grep 'placement detail' /tmp/meas-server.log; exit 1; }
+          grep -q 'resp=20[0-9]*B(measured' /tmp/meas-server.log || {
+            echo "::error::实测的响应体应约为 200KB"; grep 'placement detail' /tmp/meas-server.log; exit 1; }
+          jq -c '.shards[] | {seq:.Seq,agent:.AgentID}' /tmp/meas-run.json
+          test "$(jq '[.shards[] | select(.AgentID=="narrow")] | length' /tmp/meas-run.json)" = "0" || {
+            echo "::error::实测 200KB 之后窄网卡不该再接到分片"; exit 1; }
+          test "$(jq '[.shards[] | select(.AgentID=="wide")] | length' /tmp/meas-run.json)" = "4" || {
+            echo "::error::宽网卡应接全部分片"; exit 1; }
+          grep -q 'dimension=net' /tmp/meas-server.log || {
+            echo "::error::窄机装不下时应按带宽报过载"; exit 1; }
+
+          # 显式配置优先于实测：配上 10KB，第二场就该退回「按 VU 平分」的口径。
+          kill "$MN_PID" "$MW_PID" "$MEAS_PID" || true
+          sleep 1
+          K6P_PLACE_RESP_KB=10 ./bin/k6p-server -addr :18112 -db /tmp/k6p-meas.db -work /tmp/runs-meas2 \
+              -max-shards 8 -agents "narrow=http://127.0.0.1:19194,wide=http://127.0.0.1:19195" \
+              > /tmp/meas-server2.log 2>&1 &
+          MEAS2_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18112/healthz >/dev/null && break; sleep 0.5; done
+          ./bin/k6p-agent -addr :19194 -server http://127.0.0.1:18112 -id narrow \
+              -max-vu 8 -net-mbps 20 -port-base 7100 > /tmp/meas-narrow2.log 2>&1 &
+          MN2_PID=$!
+          ./bin/k6p-agent -addr :19195 -server http://127.0.0.1:18112 -id wide \
+              -max-vu 8 -net-mbps 1000 -port-base 7200 > /tmp/meas-wide2.log 2>&1 &
+          MW2_PID=$!
+          for i in $(seq 1 30); do
+            test "$(curl -sf http://127.0.0.1:18112/api/v1/agents | jq 'length')" = "2" && break
+            sleep 0.5
+          done
+          R3=$(runonce)
+          echo "run3=$R3"
+          grep -q 'resp=10240B(env)' /tmp/meas-server2.log || {
+            echo "::error::显式配的 K6P_PLACE_RESP_KB 应盖掉实测"; grep 'placement detail' /tmp/meas-server2.log; exit 1; }
+          test "$(jq '[.shards[] | select(.AgentID=="narrow")] | length' /tmp/meas-run.json)" = "2" || {
+            echo "::error::盖掉实测之后应回到按 VU 平分"; jq -c '.shards[] | {seq:.Seq,agent:.AgentID}' /tmp/meas-run.json; exit 1; }
+
+          kill "$MN2_PID" "$MW2_PID" "$MEAS2_PID" "$MEAS_SITE" || true
+          echo "measured demand e2e ok"

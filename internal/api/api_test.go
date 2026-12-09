@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/arayte-xu/k6p/internal/engine"
@@ -47,7 +48,7 @@ func do(t *testing.T, h http.Handler, method, path string, body any) *httptest.R
 const sampleSpec = `{
   "version": 1,
   "name": "接口冒烟",
-  "target": { "baseUrl": "http://127.0.0.1:9" },
+  "target": { "baseUrl": "http://127.0.0.1:9", "env": "local" },
   "load": { "model": "constant-vus", "vus": 1, "duration": "1s" },
   "flow": [{ "id": "ping", "method": "GET", "path": "/ping" }],
   "slo": { "p95": 500, "errorRate": 0.01 }
@@ -65,6 +66,53 @@ func TestHealthz(t *testing.T) {
 	}
 	if out["status"] != "ok" {
 		t.Fatalf("unexpected body: %v", out)
+	}
+}
+
+func TestCreateScenarioRejectsMetadataTarget(t *testing.T) {
+	h := newTestServer(t)
+
+	spec := `{
+	  "version": 1, "name": "偷凭证",
+	  "target": { "baseUrl": "http://169.254.169.254/latest/meta-data/", "env": "local" },
+	  "load": { "model": "constant-vus", "vus": 1, "duration": "1s" },
+	  "flow": [{ "id": "a", "method": "GET", "path": "/" }]
+	}`
+	rec := do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "偷凭证",
+		"spec": json.RawMessage(spec),
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "元数据") {
+		t.Fatalf("error should mention metadata: %s", rec.Body.String())
+	}
+}
+
+func TestRunRejectsMetadataOverride(t *testing.T) {
+	h := newTestServer(t)
+
+	rec := do(t, h, http.MethodPost, "/api/v1/scenarios", map[string]any{
+		"name": "正常场景",
+		"spec": json.RawMessage(sampleSpec),
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created store.Scenario
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	// 场景本身合法，但发起时把 override 改成元数据地址。
+	rec = do(t, h, http.MethodPost, "/api/v1/runs", map[string]any{
+		"scenarioId": created.ID,
+		"shards":     1,
+		"baseUrl":    "http://169.254.169.254/",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -73,6 +73,11 @@ func (s *Server) createScenario(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 建场景时就挡住元数据地址，别等到发起时才报错。
+	if err := policy.GuardTarget(&req.Spec); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	req.Spec.Normalize()
 
 	sc := &store.Scenario{Name: req.Name, Spec: req.Spec, Tags: req.Tags, Mode: string(req.Spec.Mode)}
@@ -110,6 +115,10 @@ func (s *Server) updateScenario(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := compiler.Validate(&req.Spec); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := policy.GuardTarget(&req.Spec); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -206,6 +215,10 @@ func (s *Server) validateSpecBody(w http.ResponseWriter, r *http.Request) {
 		"script":     res.Script,
 		"scriptHash": res.Hash,
 	}
+	// 目标地址有问题不算语法错误，但要在编辑器里提前警示（发起时会被拒）。
+	if err := policy.GuardTarget(&spec); err != nil {
+		out["warning"] = err.Error()
+	}
 	if plan, err := engine.BuildPlan(&spec, 1); err == nil {
 		out["totalVus"] = plan.TotalVUs
 		out["totalRps"] = plan.TotalRPS
@@ -274,6 +287,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	plan, err := engine.BuildPlan(&spec, max(1, req.Shards))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// 出站目标守卫：元数据地址、链路本地、非 local 环境的回环一律拒绝。
+	// 这一层挡手滑，硬边界在压测机的出站规则。
+	if err := policy.GuardTarget(&spec); err != nil {
+		s.audit(r, "run.denied", req.ScenarioID, err.Error())
+		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
 

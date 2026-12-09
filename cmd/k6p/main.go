@@ -188,6 +188,11 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "请用 -base-url 指定，或在环境里设置 K6P_BASE_URL")
 		return 2
 	}
+	// 出站目标守卫：元数据地址、链路本地、非 local 环境的回环。
+	if err := policy.GuardTarget(spec); err != nil {
+		fmt.Fprintln(os.Stderr, "拒绝执行:", err)
+		return 2
+	}
 	// 和生产环境同一套准入规则：CLI 不能绕过生产门禁。
 	if err := policy.FromEnv().CheckTarget(spec, &policy.Approval{ApprovedBy: *approvedBy, Ticket: *ticket}); err != nil {
 		fmt.Fprintln(os.Stderr, "拒绝执行:", err)

@@ -49,7 +49,8 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 生产目标准入 | ✅ | 命中 `K6P_PROD_HOSTS` 时需 `allowProdTest` + 审批人 + 工单，CLI 同样受限 |
 | Webhook 通知 | ✅ | 执行结束推飞书 / 钉钉 / 企业微信 / 自定义 JSON |
 | 服务端观测 | ✅ | 压测期间按间隔拉 Prometheus，结果随 run 落库，与客户端 p95 做相关性归因 |
-| 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §12，代码未实现 |
+| 目标地址守卫 | ✅ | 元数据地址 / 链路本地 / 非 local 回环，建场景与发起两处都拦 |
+| 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
 
@@ -138,6 +139,12 @@ export K6P_AI_MODEL=gpt-4o-mini                    # 可选
 生产准入的判定顺序是**目标 → 清单 → 声明 → 审批**：目标 host 命中清单但 spec 里没有
 `"allowProdTest": true`，直接 403；声明了但 `approvedBy` 与 `ticket` 缺一个，仍然 403；
 两次拒绝都会写进审计。CLI 用的是同一份规则（`-approved-by` / `-ticket`），绕不过去。
+
+在清单之前还有一层**目标地址守卫**，不需要配置就生效：云元数据地址（`169.254.169.254`、
+`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal` 等）、整个链路本地网段
+（`169.254.0.0/16`、`fe80::/10`）、以及非 `local` 环境下的回环地址，建场景时就 400，
+发起时 403 并写 `run.denied`。本机联调压自己的服务，把 `target.env` 设成 `local` 即可。
+这层挡的是手滑和照抄教程，硬边界仍在压测机的出站规则（见设计文档 §7）。
 
 ```bash
 K6P_PROD_HOSTS=api.prod.example.com K6P_API_TOKEN=$(openssl rand -hex 16) \
@@ -243,7 +250,7 @@ POST   /agent/v1/heartbeat          Agent 心跳
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程
+- **P1** 出站管控（nftables 白名单 / DNS 锁定 / secretRef）、指标 WAL、双人审批流程、多租户配额
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - **P2** 端到端归因、变点检测与拐点标注（观测接入已落地，见上文）
 - **P3** Spec 模式的 mock 干跑、场景模板库

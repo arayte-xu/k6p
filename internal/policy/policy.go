@@ -78,6 +78,13 @@ func normalizeHost(host string) string {
 	if i := strings.LastIndex(h, ":"); i > 0 && !strings.Contains(h[i:], "]") {
 		h = h[:i]
 	}
+	// IPv6 字面量带方括号（[::1]、[fd00:ec2::254]），比对前要脱掉，
+	// 否则元数据地址换个写法就能绕过。
+	if strings.HasPrefix(h, "[") {
+		if i := strings.Index(h, "]"); i > 0 {
+			h = h[1:i]
+		}
+	}
 	return h
 }
 

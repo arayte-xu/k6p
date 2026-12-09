@@ -152,10 +152,39 @@ func (h *RemoteHandle) WaitReady(ctx context.Context, timeout time.Duration) err
 			return nil
 		}
 		if st.Done {
-			return fmt.Errorf("remote shard %s failed to start: %s", h.jobID, st.Error)
+			return fmt.Errorf("remote shard %s failed to start: %s", h.jobID, startFailText(st))
 		}
 	}
 	return fmt.Errorf("remote shard %s not ready within %s", h.jobID, timeout)
+}
+
+// startFailText 把「exit status 104」这种只有数字的失败补上 k6 自己说的话。
+//
+// k6 的退出码不查手册基本看不懂（104 是脚本配置错，106 才是端口被占），
+// 而真正的原因一直躺在 stderr 里没人读——分片失败时控制台只显示一个数字，
+// 排查的人得自己上机器复现一遍。
+func startFailText(st *agentStatus) string {
+	msg := strings.TrimSpace(st.Error)
+	if msg == "" {
+		msg = fmt.Sprintf("exit code %d", st.ExitCode)
+	}
+	// stderr 是多行时取最后一行非空的：k6 把根因放在末尾，前面的只是外壳。
+	lines := strings.Split(strings.TrimSpace(st.Stderr), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			msg += ": " + clip(l, 300)
+			break
+		}
+	}
+	return msg
+}
+
+// clip 与 orchestrator 的 truncate 分开命名：两者都是「超长就截断」，但这里要保留中文省略号。
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
 
 // Unpause 让远程分片开始施压。

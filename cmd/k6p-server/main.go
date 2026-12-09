@@ -84,10 +84,43 @@ func main() {
 
 	orch := engine.New(st, k6Path, *workDir, *maxShards)
 
-	// 有远程 Agent 时，分片轮转下发；否则全部落在本机进程。
+	// 有远程 Agent 时，分片按容量下发；否则全部落在本机进程。
 	if list := parseAgents(*agents); len(list) > 0 {
 		orch.SetAgents(list)
 		log.Info("remote agents configured", "count", len(list))
+
+		// 执行前刷新容量：Agent 注册时会上报 CPU 核数与 -max-vu 上限，
+		// 这两个数字决定它该拿几个分片。静态列表里只有地址，容量得从库里取。
+		orch.SetAgentResolver(func(ctx context.Context, base []engine.AgentTarget) []engine.AgentTarget {
+			registered, err := st.ListAgents(ctx)
+			if err != nil {
+				log.Warn("refresh agent capacity failed", "err", err)
+				return base
+			}
+			byID := make(map[string]store.Agent, len(registered))
+			for _, a := range registered {
+				byID[a.ID] = a
+			}
+			out := make([]engine.AgentTarget, len(base))
+			copy(out, base)
+			for i := range out {
+				a, ok := byID[out[i].ID]
+				if !ok {
+					continue
+				}
+				// 只用上报值填空：静态配置已经写了的以配置为准（运维显式覆盖）。
+				if out[i].CPUCores == 0 {
+					out[i].CPUCores = a.CPUCores
+				}
+				if out[i].MaxVU == 0 {
+					out[i].MaxVU = a.MaxVU
+				}
+				if out[i].NetMbps == 0 {
+					out[i].NetMbps = a.NetMbps
+				}
+			}
+			return out
+		})
 	}
 
 	// 执行结束后推一条群通知。没配 K6P_WEBHOOK_URL 时完全静默。
@@ -194,18 +227,31 @@ func durDays(d time.Duration) string {
 }
 
 // parseAgents 解析 -agents 参数，ID 用主机部分，便于在 UI 上区分。
+// parseAgents 解析 -agents：逗号分隔，每项可以是 url，也可以是 "id=url"。
+//
+// 为什么要能指定 id：容量信息是按 Agent 的 -id 存在库里的，而 url 里的 host:port
+// 跟 -id 通常不是一回事（Agent 可以 -id web-01 却监听 :19090）。给了 id 就对得上，
+// 不给就退回用 host 当 id——老写法照样能用。
 func parseAgents(raw string) []engine.AgentTarget {
 	var out []engine.AgentTarget
-	for _, s := range strings.Split(raw, ",") {
-		s = strings.TrimSpace(s)
-		if s == "" {
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
 			continue
 		}
-		id := s
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
-			id = u.Host
+		id := ""
+		target := item
+		if i := strings.Index(item, "="); i > 0 && !strings.Contains(item[:i], "/") {
+			id = strings.TrimSpace(item[:i])
+			target = strings.TrimSpace(item[i+1:])
 		}
-		out = append(out, engine.AgentTarget{ID: id, URL: s})
+		if id == "" {
+			id = target
+			if u, err := url.Parse(target); err == nil && u.Host != "" {
+				id = u.Host
+			}
+		}
+		out = append(out, engine.AgentTarget{ID: id, URL: target})
 	}
 	return out
 }

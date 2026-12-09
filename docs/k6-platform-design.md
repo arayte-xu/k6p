@@ -2605,3 +2605,211 @@ triggeredBy 不是流程名（ui/web/console/cli/api/schedule） -> 当成身份
     黑名单漏一个的代价是凭空多出一批假用户。
 68. **配额提示必须带变量名和当前值。** `quota exceeded` 这种提示等于没提示：
     运维看到它的第一反应是去读源码。写清楚「谁、几个、上限多少、改哪个变量」，一次就够。
+
+## 36. 分片放置：按容量分，不按台数轮
+
+### 36.1 问题：轮转假设所有机器一样强
+
+到第 35 章为止，分片下发只有一行：
+
+```go
+target := agents[i%len(agents)]
+```
+
+四台机器、八个分片，每台两个。看着很公平——直到四台机器不是一样的东西：
+4 核的机器分到和 32 核一样多的 VU，它会先饱和。
+
+后果不只是「慢一点」：
+
+- 弱机的 p95 先翘起来，聚合时取的是**所有分片合起来的** p95，一条被拖长的尾巴把整次执行判成不达标；
+- 报告写「p95 超标 40%」，任何人第一反应都是「被测系统有性能问题」，
+  而真正的原因是压测机自己先跪了；
+- 换台机器再跑一次，数字又变了——同一份场景、同一份代码，结论不可复现。
+
+这类事故最难查的地方在于**指标本身没有撒谎**：它确实是 3.4 秒，只是这 3.4 秒里有一半是压测机排队。
+
+### 36.2 容量从哪来
+
+每台机器的容量按三级取值，先到先得：
+
+| 顺序 | 来源 | 说明 |
+| --- | --- | --- |
+| 1 | `MaxVU` | Agent 启动时 `-max-vu` 显式声明，运维知道这台机器还能干别的活 |
+| 2 | `CPUCores × 40` | 没声明时按核数估。40 是 k6 跑 HTTP 压测的经验值，单核能顶 40 个常驻 VU |
+| 3 | 200 | 连核数都没上报（老 Agent）时给个保守值，不至于除零 |
+
+为什么 `-max-vu` 优先于核数：压测机常常不是独占的。一台 32 核的机器上还跑着构建和数据库，
+它真正能给压测的可能是 200 VU 而不是 1280。核数是硬件的上限，`-max-vu` 是运维的判断，
+后者更接近事实。
+
+### 36.3 算法：放到「放上去之后负载率最低」的机器
+
+```
+按 VU 降序排列分片
+for 每个分片:
+    选一台机器 m，使 (assigned[m] + v) / cap[m] 最小
+    平手时选已分配 VU 更少的（避免小分片全落在一台上）
+    落上去
+```
+
+三个版本才写对，每一步的错法都值得记下来：
+
+**第一版：剩余容量最大。** 100 和 400 两台机器，四个 10 VU 的分片——
+
+```
+分片1 -> 400（剩 390）
+分片2 -> 400（剩 380）
+分片3 -> 400（剩 370）
+分片4 -> 400（剩 360）
+结果 [1 1 1 1]？不，是 [0 4]。弱机一个都没拿到。
+```
+
+剩余容量最大永远偏爱最大的机器：它剩 390 时仍然比 100 大。这个贪心根本不收敛到均衡。
+
+**第二版：当前负载率最低。** 初始所有机器负载率都是 0，第一片全是平手，
+平手规则一退化成「按列表顺序」，最大的分片就落进了最弱的机器——刚好是反的。
+
+**第三版：放上去之后的负载率。** 比较 `(assigned+v)/cap`，用交叉相乘避免浮点：
+
+```go
+if (assigned[i]+v)*caps[best] < (assigned[best]+v)*caps[i] {
+    best = i
+}
+```
+
+这才既照顾了「谁更空」，又照顾了「这一片有多大」。`TestPlaceProportionalToCapacity`
+断言 100:400 的两台机器上 10 个等大分片得到 2:8；`TestPlaceBigShardFirst` 断言
+一个 100 VU 的大分片不会被塞进 100 容量的机器。
+
+**容量不够不拒绝。** 想跑 500 VU 而平台只有 400 的容量时，仍然照跑——把负载压上去，
+让用户看到「弱机会先饱和」这个事实，比在 API 层回一个 400 有用得多。但会打一条 Warn：
+
+```
+level=WARN msg="placement over capacity" want_vus=8 capacity_vus=6
+  hint=加机器或减小负载，否则弱机会先饱和、数字偏低
+```
+
+摘要里过载的机器带 `!`：
+
+```
+placement="weak=1/2VU strong=3/6VU!"
+```
+
+### 36.4 容量要在每次执行前刷
+
+`-agents` 是静态列表，里面只有地址。容量存在 `agent` 表里，是 Agent 心跳上报的。
+控制面启动时 Agent 可能还没上线，所以不能在启动时读一次就完：
+
+```go
+orch.SetAgentResolver(func(ctx context.Context, base []engine.AgentTarget) []engine.AgentTarget {
+    registered, _ := st.ListAgents(ctx)
+    // 只填空：静态配置里写了的以配置为准，运维显式覆盖优先
+})
+```
+
+「只填空」这条很关键。`-agents` 里已经写了 `CPUCores` 的是运维在说话，
+库里那份是 Agent 自报；运维既然手动写了，就以他为准。
+
+### 36.5 `-agents` 支持 id=url
+
+容量按 Agent 的 `-id` 存在库里，而 url 里的 `host:port` 跟 `-id` 通常不是一回事：
+Agent 可以 `-id web-01` 却监听 `:19090`。原来 `parseAgents` 拿 `u.Host` 当 ID，
+和库里对不上，容量永远取不到，放置就退化成「按核数估」——所有机器看起来都一样强，
+又回到了轮转。
+
+现在两种写法都认：
+
+```bash
+-agents "web-01=http://10.0.0.11:19090,web-02=http://10.0.0.12:19090"
+-agents "http://10.0.0.11:19090"       # 老写法：ID 取 host
+```
+
+判据是「等号左边不含 `/`」——`http://a/path?x=1` 里的等号属于 URL，不属于分隔符。
+
+### 36.6 顺带修掉：0 VU 的分片
+
+按容量放置一上线就撞到一个更早就存在的坑。2 个 VU 的场景填了 `shards: 4`：
+`2/4 = 0`，有两个分片分到 0 个 VU，k6 直接拒绝启动——
+
+```
+level=error msg="There were problems with the specified script configuration:
+  - scenario main has configuration errors: the number of VUs must be more than 0"
+exit status 104
+```
+
+整次执行判 `failed`。发起人只是多填了个数字，却得到一次「压测失败」，
+而且错误信息只有一个 `exit status 104`——104 是脚本配置错、106 才是端口被占，
+不查手册谁也看不出来。
+
+两处一起改：
+
+1. **分片数夹在 VU 数以内**（`clampShards`）。2 个 VU 最多切 2 片，打一条 Warn
+   说明想要几片、实际几片。这不是失败，是「切不出更多了」。
+2. **失败信息带上 k6 的 stderr 末行**（`startFailText`）。分片起不来时
+   `run.error` 从 `exit status 104` 变成：
+
+```
+remote shard shd_1166d3d8 failed to start: exit status 104:
+  - scenario main has configuration errors: the number of VUs must be more than 0
+```
+
+300 字节截断，压成一行——这一列会进列表页，多行会把表格撑开。
+
+### 36.7 实测
+
+两台 Agent 跑在同一台机器上，`weak -max-vu 100`、`strong -max-vu 300`，
+8 VU 的场景切 4 片：
+
+```
+run=run_3f0ce3ea7fcb4f31 vus=8
+status=completed
+seq=0 agent=strong target=2 VUs status=passed
+seq=1 agent=strong target=2 VUs status=passed
+seq=2 agent=weak   target=2 VUs status=passed
+seq=3 agent=strong target=2 VUs status=passed
+level=INFO msg="shards placed" shards=4 placement="weak=1/2VU strong=3/6VU"
+```
+
+1:3，正是容量的比例。执行详情页的分片表新增「压测机」一列，
+不用翻日志就能看出哪个分片落在哪台机器上（`docs/assets/ui-placement.png`）。
+
+把两台机器的 `-max-vu` 改成 2 和 4，容量 6 装 8 VU：
+
+```
+placement="weak=1/2VU strong=3/6VU!"
+level=WARN msg="placement over capacity" want_vus=8 capacity_vus=6
+```
+
+2 VU 硬要 4 片：
+
+```
+level=WARN msg="shards clamped" want_shards=4 got_shards=2 vus=2 max_shards=8
+status=completed  shards=2
+```
+
+### 36.8 边界
+
+- **只按 VU 分，不看带宽和连接数。** 一个 8 核机器压 2KB 响应和一个 8 核机器压 2MB 响应，
+  能顶的 VU 不是一个数量级。带宽维度的容量估算在 `EstimateCapacity` 里有，但没接进放置。
+- **内存不参与。** 大量 VU 的 k6 进程内存占用很可观，一台机器 VU 塞太多会 OOM，
+  现象是分片莫名消失。现在的做法是 `-max-vu` 里已经留了余量。
+- **不做亲和。** 分片之间不共享状态，所以不需要「同一场景的分片放同一台」这种约束。
+  真要做，得先有「分片间通信」这个前提。
+- **放置是一次性的。** 执行中途加机器不会重新分配——中途搬分片等于重启压测，
+  数字会断成两截。
+
+### 36.9 踩坑
+
+69. **贪心要看「做完之后」的状态，不是「现在」的状态。** 「剩余容量最大」和「当前负载率最低」
+    都是看现在，一个偏爱大机器、一个在初始全零时退化成按顺序。只有「放上去之后的负载率」
+    才同时包含「这台多空」和「这片多大」两个信息。
+70. **平手规则不是细节，是正确性的一部分。** 第二版算法的失败完全发生在初始状态：
+    所有机器负载率都是 0，谁先谁后决定了最大的分片去哪。平手必须有确定的、有意义的判据。
+71. **测试要能抓到「比例」而不只是「跑通」。** 第一版算法在「每片都有落点」「不越界」
+    这些断言下全绿，只有断言 1:3 比例的那个测试红了。均衡类算法的测试，
+    断言必须落在分配比例上。
+72. **配置错误和压测失败必须分开报。** 0 VU 的分片不是「系统慢」，是「参数不自洽」。
+    两者都变成 `failed` 的时候，失败率这个指标就开始骗人了。
+73. **同一台机器跑两个 Agent 会抢端口。** 两个 Agent 都从 6565 起分配 k6 控制端口，
+    第三个分片起来时撞上对方，k6 以 106 退出（不是 104）。`-port-base` 就是为了这个：
+    本地复现集群行为时，两台 Agent 用 6600 / 6800。

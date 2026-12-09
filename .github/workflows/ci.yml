@@ -411,3 +411,81 @@ jobs:
 
           kill "$ACTOR_PID" || true
           echo "per-actor quota e2e ok"
+      - name: 分片该按机器容量分配，不是挨个轮
+        run: |
+          # 两台机器：weak 上报 100 VU、strong 上报 300。4 个分片应按 1:3 落。
+          # 另外单独验一次「2 个 VU 硬要 4 片」：不能切出 0 VU 的分片（k6 会 104 退出）。
+          ./bin/k6p-server -addr :18104 -db /tmp/k6p-place.db -work /tmp/runs-place \
+              -max-shards 8 -agents "weak=http://127.0.0.1:19190,strong=http://127.0.0.1:19191" \
+              > /tmp/place-server.log 2>&1 &
+          PLACE_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18104/healthz >/dev/null && break; sleep 0.5; done
+
+          ./bin/k6p-agent -addr :19190 -server http://127.0.0.1:18104 -id weak \
+              -max-vu 100 -port-base 6600 > /tmp/place-weak.log 2>&1 &
+          WEAK_PID=$!
+          ./bin/k6p-agent -addr :19191 -server http://127.0.0.1:18104 -id strong \
+              -max-vu 300 -port-base 6800 > /tmp/place-strong.log 2>&1 &
+          STRONG_PID=$!
+          for i in $(seq 1 30); do
+            test "$(curl -sf http://127.0.0.1:18104/api/v1/agents | jq 'length')" = "2" && break
+            sleep 0.5
+          done
+
+          jq -n '{version:1,name:"放置八VU",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
+                  load:{model:"constant-vus",vus:8,duration:"5s"},
+                  flow:[{id:"root",method:"GET",path:"/",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-scn.json
+          jq -n '{version:1,name:"放置两VU",target:{baseUrl:"http://127.0.0.1:18080",env:"local"},
+                  load:{model:"constant-vus",vus:2,duration:"5s"},
+                  flow:[{id:"root",method:"GET",path:"/",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
+                  slo:{p95:3000,errorRate:0.1}}' > /tmp/place-scn-small.json
+
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/place-scn.json \
+               http://127.0.0.1:18104/api/v1/scenarios > /tmp/place-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/place-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/place-scn.out)
+
+          RUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                -d "{\"scenarioId\":\"$SCN\",\"shards\":4}" \
+                http://127.0.0.1:18104/api/v1/runs | jq -r '.ID // .id')
+          echo "run=$RUN"
+          for i in $(seq 1 90); do
+            curl -sf "http://127.0.0.1:18104/api/v1/runs/$RUN" > /tmp/place-run.json
+            ST=$(jq -r '.run.Status' /tmp/place-run.json)
+            case "$ST" in completed|failed|canceled) break;; esac
+            sleep 1
+          done
+          jq -c '.shards[] | {seq:.Seq,agent:.AgentID,target:.Target,status:.Status}' /tmp/place-run.json
+          test "$ST" = "completed" || { echo "::error::执行没跑完：$ST"; cat /tmp/place-run.json; exit 1; }
+
+          # 4 个分片、容量 100 与 300：强机 3 片，弱机 1 片。
+          test "$(jq '[.shards[] | select(.AgentID=="strong")] | length' /tmp/place-run.json)" = "3" || {
+            echo "::error::强机没拿到 3 个分片（还在轮转？）"; exit 1; }
+          test "$(jq '[.shards[] | select(.AgentID=="weak")] | length' /tmp/place-run.json)" = "1" || {
+            echo "::error::弱机的分片数不对"; exit 1; }
+          grep -q 'shards placed' /tmp/place-server.log || { echo "::error::没留下放置日志"; exit 1; }
+          grep -q 'strong=3/6VU' /tmp/place-server.log || {
+            echo "::error::放置摘要不对"; grep 'shards placed' /tmp/place-server.log; exit 1; }
+
+          # 2 个 VU 想切 4 片：夹到 2 片，别让 k6 拿着 0 VU 去启动。
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/place-scn-small.json \
+               http://127.0.0.1:18104/api/v1/scenarios > /tmp/place-scn-small.out
+          SSCN=$(jq -r '.ID // .id' /tmp/place-scn-small.out)
+          SRUN=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                 -d "{\"scenarioId\":\"$SSCN\",\"shards\":4}" \
+                 http://127.0.0.1:18104/api/v1/runs | jq -r '.ID // .id')
+          for i in $(seq 1 60); do
+            curl -sf "http://127.0.0.1:18104/api/v1/runs/$SRUN" > /tmp/place-run-small.json
+            SST=$(jq -r '.run.Status' /tmp/place-run-small.json)
+            case "$SST" in completed|failed|canceled) break;; esac
+            sleep 1
+          done
+          test "$SST" = "completed" || {
+            echo "::error::2VU 4 片的执行不该失败：$SST"; jq -c '.run.Error' /tmp/place-run-small.json; exit 1; }
+          test "$(jq '.shards | length' /tmp/place-run-small.json)" = "2" || {
+            echo "::error::分片数应被 VU 数夹到 2"; exit 1; }
+          grep -q 'shards clamped' /tmp/place-server.log || { echo "::error::夹分片数没留日志"; exit 1; }
+
+          kill "$WEAK_PID" "$STRONG_PID" "$PLACE_PID" || true
+          echo "placement e2e ok"

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,9 @@ type Orchestrator struct {
 	mu     sync.Mutex
 	active map[string]*activeRun
 	agents []AgentTarget
-	logger *slog.Logger
+	// agentResolver 在每次执行开始前刷新机器容量（Agent 注册时上报的 CPU / 上限随时会变）。
+	agentResolver func(context.Context, []AgentTarget) []AgentTarget
+	logger        *slog.Logger
 
 	// onFinish 在每次执行进入终态后回调，用来做通知一类的副作用。
 	// 放在这里是因为只有编排器知道"这一轮真的结束了"，包括失败与超时。
@@ -69,13 +72,23 @@ func (o *Orchestrator) Bus() *Bus { return o.bus }
 
 // SetAgents 设置远程压测机列表。为空时全部分片落在本机进程上。
 //
-// 分片按轮转分配，同一台机器上最多 ceil(shards/agents) 个 k6 进程；
-// 想更精确地均衡，应在发起前用 EstimateCapacity 反算所需台数。
+// 分片按容量分配（见 Place）：容量大的机器拿更多分片，而不是按台数平摊。
+// 容量来自 AgentTarget 的 MaxVU / CPUCores，可用 SetAgentResolver 在执行前刷新。
 // SetAgents 更新远程压测机列表。
 func (o *Orchestrator) SetAgents(list []AgentTarget) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.agents = append([]AgentTarget(nil), list...)
+}
+
+// SetAgentResolver 注册「执行前刷新机器容量」的回调。
+//
+// 为什么不在 SetAgents 的时候刷一次就完：Agent 是随时注册、随时改上限的，
+// 控制面启动时它们可能还没上线。放在每次执行开始前刷，代价是每轮几次 SQLite 查询。
+func (o *Orchestrator) SetAgentResolver(fn func(context.Context, []AgentTarget) []AgentTarget) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.agentResolver = fn
 }
 
 // Agents 返回当前远程压测机列表。
@@ -107,22 +120,18 @@ func (o *Orchestrator) fireFinish(ctx context.Context, runID string) {
 	}()
 }
 
-// launch 决定第 i 个分片落在哪里：有 Agent 就轮转下发，否则本机多进程。
+// launch 启动第 i 个分片。place 是 Place 给出的落点下标；-1 或越界表示落在本机。
 //
 // 本机端口不写死 6565+i：同一台机器上可能有别的进程（或上一次执行的残留）
 // 正占着某个端口，k6 会以 bind 失败直接退出。这里从 6565 起找第一个空闲端口。
-func (o *Orchestrator) launch(ctx context.Context, i int, job Job, used map[int]bool) (ShardHandle, string, error) {
-	o.mu.Lock()
-	agents := append([]AgentTarget(nil), o.agents...)
-	o.mu.Unlock()
-
-	if len(agents) == 0 {
+func (o *Orchestrator) launch(ctx context.Context, place []int, i int, job Job, targets []AgentTarget, used map[int]bool) (ShardHandle, string, error) {
+	if len(targets) == 0 || i >= len(place) || place[i] < 0 || place[i] >= len(targets) {
 		job.Port = pickPort(6565, used)
 		h, err := o.runner.Start(ctx, job)
 		return h, "", err
 	}
 
-	target := agents[i%len(agents)]
+	target := targets[place[i]]
 	job.Port = 0 // 端口由 Agent 分配
 	l := &RemoteLauncher{Target: target}
 	h, err := l.Launch(ctx, job)
@@ -152,8 +161,14 @@ func (o *Orchestrator) Start(run *store.Run, shardCount int) error {
 	if shardCount <= 0 {
 		shardCount = 1
 	}
-	if shardCount > o.maxShards {
-		shardCount = o.maxShards
+	if clamped := clampShards(shardCount, run.PlannedVUs, o.maxShards); clamped != shardCount {
+		o.log().Warn("shards clamped", "run", run.ID,
+			"want_shards", shardCount, "got_shards", clamped,
+			"vus", run.PlannedVUs, "max_shards", o.maxShards)
+		shardCount = clamped
+	}
+	if shardCount <= 0 {
+		shardCount = 1
 	}
 
 	o.mu.Lock()
@@ -284,6 +299,32 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 
 	// 4. 拉起全部分片，先暂停。
 	o.setStatus(ctx, run.ID, store.RunProvisioning, "")
+
+	// 分片落点：按每台机器的容量分配，不是轮转。
+	// 4 核和 32 核各分到同样多的 VU，弱的那台会先饱和——它的 p95 拖高全局，
+	// 报告上却只会写「系统变慢了」。
+	o.mu.Lock()
+	resolver := o.agentResolver
+	targets := append([]AgentTarget(nil), o.agents...)
+	o.mu.Unlock()
+	if resolver != nil && len(targets) > 0 {
+		targets = resolver(ctx, targets)
+	}
+	shardVUs := make([]int, len(plan.Shards))
+	for i, sp := range plan.Shards {
+		shardVUs[i] = shardPlanVUs(sp)
+	}
+	place := Place(shardVUs, targets)
+	if len(targets) > 0 {
+		o.log().Info("shards placed", "run", run.ID, "shards", len(plan.Shards),
+			"placement", PlacementSummary(place, shardVUs, targets))
+		if total := sumInts(shardVUs); total > totalCapacity(targets) {
+			o.log().Warn("placement over capacity",
+				"run", run.ID, "want_vus", total, "capacity_vus", totalCapacity(targets),
+				"hint", "加机器或减小负载，否则弱机会先饱和、数字偏低")
+		}
+	}
+
 	handles := make([]ShardHandle, 0, len(plan.Shards))
 	startFails := 0
 	usedPorts := map[int]bool{}
@@ -301,7 +342,7 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 			Dir:        dir,
 			Paused:     true,
 		}
-		h, agentID, err := o.launch(ctx, i, job, usedPorts)
+		h, agentID, err := o.launch(ctx, place, i, job, targets, usedPorts)
 		if err != nil {
 			startFails++
 			shards[i].Status = "failed"
@@ -804,4 +845,56 @@ func ResolveBaseURL(spec *model.Spec) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("environment variable %s is not set (spec.target.baseUrl references %s)", name, raw)
+}
+
+// shardPlanVUs 取一个分片计划的 VU 规模，用于放置时按容量分配。
+//
+// 迭代型 executor 靠 execution-segment 切分，每个分片的 VU 数相同，取 1 即可（等权）。
+func shardPlanVUs(sp Shard) int {
+	for _, k := range []string{EnvVUs, EnvPreVUs, EnvMaxVUs} {
+		if v, ok := sp.Env[k]; ok {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 1
+}
+
+func sumInts(v []int) int {
+	n := 0
+	for _, x := range v {
+		n += x
+	}
+	return n
+}
+
+func totalCapacity(targets []AgentTarget) int {
+	n := 0
+	for _, t := range targets {
+		n += t.CapacityVUs()
+	}
+	return n
+}
+
+// clampShards 定下这次执行真正切几片。
+//
+// 两个上限：平台的 max-shards，以及「每个分片至少 1 个 VU」。
+// 后者是被 2 VU / 4 片那次真实失败逼出来的：有两片分到 0 个 VU，
+// k6 报「the number of VUs must be more than 0」并以 104 退出，
+// 整次执行判 failed——但发起人只是多填了个分片数，不是压测失败。
+func clampShards(want, plannedVUs, maxShards int) int {
+	if want <= 0 {
+		want = 1
+	}
+	if maxShards > 0 && want > maxShards {
+		want = maxShards
+	}
+	if plannedVUs > 0 && want > plannedVUs {
+		want = plannedVUs
+	}
+	if want <= 0 {
+		want = 1
+	}
+	return want
 }

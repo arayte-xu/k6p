@@ -64,6 +64,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 采样重建 | ✅ | 摘要缺失（被中止 / 控制面被杀）时用实时采样推算 KPI，全链路标「估算」且不参与判定 |
 | 配额 | ✅ | 全局三条 + **按人**两条（进行中 / 当天），越界 429 且不落库、提示带变量名；默认不限 |
 | 执行归属 | ✅ | 每条执行记 `actor`（`X-K6P-Actor` / `K6P_ACTOR` / 调度器），列表显示发起人；老库自动补列 |
+| 分片放置 | ✅ | 按各机容量（`-max-vu` → 核数×40 → 200）分配，大分片先落；超容量只告警不拒绝 |
 | 数据保留 | ✅ | 执行 / 采样 / 审计三条独立保留期，后台定期清理；默认永久保留 |
 | 定时执行 | ✅ | 五字段 cron 到点自动发起，与人手发起同一套准入/配额/落库；生产目标不许定时 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
@@ -119,8 +120,10 @@ curl -X POST localhost:8080/api/v1/runs -d '{
 ```bash
 ./bin/k6p-agent -server http://k6p.internal:8080 -labels region=sz -net-mbps 10000 -max-vu 3000
 
-# 控制面启动时带上 Agent 地址，分片按轮转下发
+# 控制面启动时带上 Agent 地址，分片按各机容量分配（强机多分，弱机少分）
 ./bin/k6p-server -agents http://10.0.0.11:9090,http://10.0.0.12:9090
+# 机器不一样强时给 Agent 起个名字，容量按 id 从库里取（配置里写了就以配置为准）
+./bin/k6p-server -agents "weak=http://10.0.0.11:9090,strong=http://10.0.0.12:9090"
 ```
 
 CI 里跑一次并卡阈值：
@@ -691,6 +694,49 @@ CLI 用 `-requester` 或 `K6P_ACTOR`；定时规则的执行算在 `schedule:<�
 概览的配额卡会同时显示全局和「我的」（`docs/assets/ui-actor-dash.png`）：
 全局还剩多少是一回事，我还能不能再跑是另一回事。
 
+## 强机多分、弱机少分：轮转是错的
+
+四台机器、八个分片，`i % 4` 每台两个。前提是所有机器一样强——真实环境里从来不是。
+4 核的机器分到和 32 核一样多的 VU，它会先饱和，它的 p95 拖高整次执行的 p95，
+报告上写「超标 40%」，你看的是压测机排队的时间。
+
+现在按容量分：
+
+```bash
+# Agent 侧声明自己最多能吃多少（不写就按核数 × 40 估）
+./bin/k6p-agent -server http://k6p:8080 -id weak   -max-vu 100
+./bin/k6p-agent -server http://k6p:8080 -id strong -max-vu 300
+
+# 控制面按 id 从库里取容量；= 前面是 id，后面是地址
+./bin/k6p-server -agents "weak=http://10.0.0.11:9090,strong=http://10.0.0.12:9090"
+```
+
+8 VU 切 4 片，容量 100:300，落点是 1:3：
+
+```
+seq=0 agent=strong  seq=1 agent=strong  seq=2 agent=weak  seq=3 agent=strong
+level=INFO msg="shards placed" shards=4 placement="weak=1/2VU strong=3/6VU"
+```
+
+![分片落点](docs/assets/ui-placement.png)
+
+算法一句话：**大分片先放，每片落到「放上去之后负载率最低」的那台。**
+容量不够不拒绝，照跑，但会告警并在摘要里给过载的机器打一个 `!`：
+
+```
+level=WARN msg="placement over capacity" want_vus=8 capacity_vus=6
+```
+
+两件顺带修掉的事，都是这个功能上线后才暴露出来的：
+
+1. **2 个 VU 填了 4 个分片。** 有两片分到 0 个 VU，k6 报「the number of VUs must be more than 0」
+   直接退出，整次执行判 `failed`——发起人只是多填了个数字。现在分片数会被夹到 VU 数以内并打 Warn。
+2. **同一台机器跑两个 Agent 会抢端口。** 都从 6565 起分配 k6 控制端口，撞上就 106 退出。
+   加了 `-port-base`：本地复现集群行为时用 6600 / 6800。
+
+分片起不来时的错误也换了：以前只有 `exit status 104`（不查手册看不出是脚本配置错，106 才是端口占用），
+现在带上 k6 自己说的话——`exit status 104: … the number of VUs must be more than 0`。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -747,13 +793,13 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，35 章）](docs/k6-platform-design.md)
+- [设计方案（完整，36 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 
 ## Roadmap
 
-- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、**按项目**的多租户配额（按人已有，见上文「额度算在谁头上」）
+- **P1** 出站管控（nftables 白名单 / DNS 锁定）、指标 WAL、**按项目**的多租户配额（按人已有，见上文「额度算在谁头上」）、放置看带宽与内存（现在只看 VU）
 - **P1.5** 决策点：上线 4 周后看周活跃发起人数、自助发起占比、门禁拦截次数，不达标即停
 - ~~**P2** 端到端归因、变点检测与拐点标注~~ 观测接入与拐点已落地，端到端 trace 归因仍缺
 - ~~**P3** Spec 模式的 mock 干跑、场景模板库~~ 已完成（见上文「编译通过，脚本却跑不起来」「从模板开始」）

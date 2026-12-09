@@ -844,7 +844,7 @@ async function renderRunDetail(id) {
     <div class="grid cols-2">
       <div class="card">
         <h3>分片</h3>
-        <table id="shards"><thead><tr><th>#</th><th>目标</th><th>状态</th><th>退出码</th></tr></thead><tbody></tbody></table>
+        <table id="shards"><thead><tr><th>#</th><th>压测机</th><th>目标</th><th>状态</th><th>退出码</th></tr></thead><tbody></tbody></table>
       </div>
       <div class="card">
         <h3>事件</h3>
@@ -898,12 +898,13 @@ function renderShards(shards) {
   tbody.innerHTML = shards.map(s => `
     <tr>
       <td class="num">${s.Seq}</td>
+      <td class="mono" style="font-size:12px">${esc(s.AgentID || '本机')}</td>
       <td class="mono" style="font-size:12px">${esc(s.Target || s.Segment || '-')}</td>
       <td>${statusTag(s.Status)}</td>
       <td class="num">${s.ExitCode}</td>
     </tr>${s.Error ? `
-    <tr><td colspan="4" class="mono" style="font-size:12px;color:#ff9c9c;padding-top:0">${esc(s.Error)}</td></tr>` : ''}`).join('')
-    || `<tr><td colspan="4" class="muted">无分片</td></tr>`;
+    <tr><td colspan="5" class="mono" style="font-size:12px;color:#ff9c9c;padding-top:0">${esc(s.Error)}</td></tr>` : ''}`).join('')
+    || `<tr><td colspan="5" class="muted">无分片</td></tr>`;
 }
 
 function renderEvents(insights) {

@@ -37,6 +37,7 @@ func main() {
 	netMbps := flag.Int("net-mbps", 1000, "网卡带宽（Mbps），用于容量反算")
 	id := flag.String("id", "", "Agent ID，默认取主机名")
 	k6Bin := flag.String("k6", "", "k6 可执行文件路径")
+	portBase := flag.Int("port-base", 6565, "本机 k6 控制端口起始值；同一台机器跑多个 Agent 时用不同值避开撞车")
 	flag.Parse()
 
 	if *id == "" {
@@ -65,14 +66,15 @@ func main() {
 	}
 
 	ag := &agent{
-		id:      *id,
-		labels:  parseLabels(*labels),
-		workDir: *workDir,
-		netMbps: *netMbps,
-		maxVU:   *maxVU,
-		k6Ver:   k6Ver,
-		runner:  &engine.Runner{K6Path: k6Path},
-		jobs:    map[string]*jobEntry{},
+		id:       *id,
+		labels:   parseLabels(*labels),
+		workDir:  *workDir,
+		netMbps:  *netMbps,
+		maxVU:    *maxVU,
+		portBase: *portBase,
+		k6Ver:    k6Ver,
+		runner:   &engine.Runner{K6Path: k6Path},
+		jobs:     map[string]*jobEntry{},
 	}
 
 	// 分片现场落盘：Agent 被 kill 时没有任何机会跑清理代码，
@@ -130,8 +132,12 @@ type agent struct {
 	workDir string
 	netMbps int
 	maxVU   int
-	k6Ver   string
-	runner  *engine.Runner
+	// portBase 是本机 k6 控制端口的起点。同一台机器上跑多个 Agent 时，
+	// 各自从 6565 起分配就会抢同一个端口——k6 bind 失败直接退出，
+	// 分片在 starting 就挂了，报告上却只是一次「执行失败」。
+	portBase int
+	k6Ver    string
+	runner   *engine.Runner
 	// registry 是跨进程的现场记录，Agent 重启后靠它清残骸；可能为 nil（打开失败时）。
 	registry *agentstate.Registry
 
@@ -346,14 +352,18 @@ func (a *agent) lookup(w http.ResponseWriter, id string) *jobEntry {
 
 // allocPortLocked 分配一个本机 k6 控制端口。调用方需持锁。
 func (a *agent) allocPortLocked() int {
+	base := a.portBase
+	if base <= 0 {
+		base = 6565
+	}
 	if a.nextPort == 0 {
-		a.nextPort = 6565
+		a.nextPort = base
 	}
 	for i := 0; i < 2000; i++ {
 		p := a.nextPort
 		a.nextPort++
-		if a.nextPort > 8600 {
-			a.nextPort = 6565
+		if a.nextPort > base+2000 {
+			a.nextPort = base
 		}
 		if !portInUse(p) && !a.portAssignedLocked(p) {
 			return p

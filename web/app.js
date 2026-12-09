@@ -103,6 +103,34 @@ function conclusionText(c) {
   return { pass: '达标', fail: '未达标', doubtful: '结论存疑' }[c] || (c || '-');
 }
 
+// 预检结果：三档固定语义。pass 查过没问题 / warn 能跑但先看一眼 / fail 发起也会被拒。
+function preflightHTML(res) {
+  const map = {
+    pass: ['pass', '可以发起'],
+    warn: ['doubtful', '能跑，但先看一眼'],
+    fail: ['fail', '不能跑'],
+  };
+  const [cls, label] = map[res.verdict] || ['', res.verdict || '-'];
+  const rows = (res.checks || []).map(c => {
+    const tag = c.level === 'pass' ? '<span class="tag pass">通过</span>'
+      : c.level === 'fail' ? '<span class="tag fail">阻断</span>'
+      : '<span class="tag doubtful">注意</span>';
+    return `<tr>
+      <td>${tag}</td>
+      <td class="mono" style="font-size:12px">${esc(c.name)}</td>
+      <td>${esc(c.detail)}${c.hint ? `<div class="muted" style="font-size:12px;margin-top:2px">${esc(c.hint)}</div>` : ''}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="card" style="margin-top:16px">
+    <h3>跑前预检 <span class="tag ${cls}">${label}</span>
+      <span class="muted" style="font-size:12px">${res.elapsedMs}ms${res.baseUrl ? ' · ' + esc(res.baseUrl) : ''}</span></h3>
+    <table>
+      <thead><tr><th>结果</th><th>检查</th><th>说明</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="3" class="muted">没有检查项</td></tr>`}</tbody>
+    </table>
+  </div>`;
+}
+
 /* ------------------------------------------------------------------ 路由 */
 
 function parseHash() {
@@ -381,6 +409,7 @@ async function renderScenarioEditor(id) {
         </div>
         <div class="row">
           <button class="btn" id="validate">校验</button>
+          <button class="btn" id="preflight-btn">跑前预检</button>
           <button class="btn primary" id="save">保存</button>
           ${scenario ? `<button class="btn" id="compile">看编译产物</button>` : ''}
           ${scenario ? `<button class="btn danger" id="del">删除</button>` : ''}
@@ -392,6 +421,7 @@ async function renderScenarioEditor(id) {
         <div id="preview" class="muted">点「校验」或「看编译产物」后，这里会显示生成的 k6 脚本。</div>
       </div>
     </div>
+    <div id="preflight"></div>
     ${scenario ? `<div id="trend" style="margin-top:16px"></div>` : ''}
   `;
 
@@ -446,6 +476,22 @@ async function renderScenarioEditor(id) {
       preview.textContent = res.script;
     } catch (e) {
       hint.innerHTML = `<span class="tag fail">校验失败</span> ${esc(e.message)}`;
+    }
+  };
+
+  // 预检用编辑器里的当前内容，不要求先保存——写一半就想知道能不能跑是常态。
+  document.getElementById('preflight-btn').onclick = async () => {
+    const box = document.getElementById('preflight');
+    box.innerHTML = `<div class="card muted" style="margin-top:16px">正在预检：编译、目标守卫、逐个接口试一次…</div>`;
+    try {
+      const body = readForm();
+      const res = await api('/api/v1/preflight', {
+        method: 'POST',
+        body: JSON.stringify({ spec: body.spec }),
+      });
+      box.innerHTML = preflightHTML(res);
+    } catch (e) {
+      box.innerHTML = `<div class="card" style="margin-top:16px"><span class="tag fail">预检没跑成</span> ${esc(e.message)}</div>`;
     }
   };
 

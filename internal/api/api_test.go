@@ -240,3 +240,37 @@ func TestEstimate(t *testing.T) {
 		t.Fatalf("missing requiredAgents: %v", out)
 	}
 }
+
+// 预检接口对「还没保存的 spec」也要能用：编辑器里改到一半就想知道能不能跑。
+func TestPreflightUnsavedSpec(t *testing.T) {
+	h := newTestServer(t)
+	rec := do(t, h, http.MethodPost, "/api/v1/preflight", map[string]any{
+		"spec": json.RawMessage(sampleSpec),
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Verdict string `json:"verdict"`
+		Checks  []struct {
+			Name  string `json:"name"`
+			Level string `json:"level"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	// sampleSpec 指向 127.0.0.1:9，必然连不上，结论必须是 fail 而不是「没事」。
+	if out.Verdict != "fail" {
+		t.Fatalf("verdict = %s, checks = %+v", out.Verdict, out.Checks)
+	}
+	found := false
+	for _, c := range out.Checks {
+		if c.Name == "probe GET /ping" && c.Level == "fail" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("probe check missing: %+v", out.Checks)
+	}
+}

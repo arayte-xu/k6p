@@ -10,6 +10,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
+	"github.com/arayte-xu/k6p/internal/preflight"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -224,6 +225,54 @@ func (s *Server) validateSpecBody(w http.ResponseWriter, r *http.Request) {
 		out["totalRps"] = plan.TotalRPS
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// preflightSpecBody 是跑前预检：编译、守卫、逐个接口试探、容量。
+//
+// scenarioId 与 spec 二选一：编辑器里还没保存的场景可以直接传 spec。
+// 结果永远是 200——预检的产出是「几条检查项」，不是 HTTP 层面的成败。
+func (s *Server) preflightSpec(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ScenarioID string     `json:"scenarioId"`
+		Spec       model.Spec `json:"spec"`
+		BaseURL    string     `json:"baseUrl"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
+		return
+	}
+
+	spec := req.Spec
+	if req.ScenarioID != "" {
+		sc, err := s.store.GetScenario(r.Context(), req.ScenarioID)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "scenario not found")
+			return
+		}
+		spec = sc.Spec
+	}
+	if spec.Target.BaseURL == "" && req.BaseURL == "" {
+		writeErr(w, http.StatusBadRequest, "scenarioId or spec is required")
+		return
+	}
+
+	list, _ := s.store.ListAgents(r.Context())
+	profiles := make([]engine.AgentProfile, 0, len(list))
+	for _, a := range list {
+		profiles = append(profiles, engine.AgentProfile{
+			ID: a.ID, CPUCores: a.CPUCores, NetMbps: a.NetMbps, MaxVU: a.MaxVU,
+		})
+	}
+
+	res := preflight.Run(r.Context(), &spec, preflight.Options{
+		Timeout: 3 * time.Second,
+		BaseURL: req.BaseURL,
+		Agents:  profiles,
+	})
+	if req.ScenarioID != "" {
+		s.audit(r, "scenario.preflight", req.ScenarioID, "verdict="+res.Verdict)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // compileSpecBody 只返回编译产物，不落库。

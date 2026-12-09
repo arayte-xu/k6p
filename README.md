@@ -57,6 +57,7 @@ k6 原生不支持分布式，社区方案是 k6-operator（每个分片一个 P
 | 离线 HTML 报告 | ✅ | 单文件、零外链、内联 SVG 曲线，双击就看；CI 可当 artifact 存档 |
 | 崩溃恢复 | ✅ | 控制面被杀后残留的 k6 进程，重启时按落库的控制地址停掉，再把执行标 orphaned |
 | Agent 自愈 | ✅ | 压测机重启后按 `jobs.json` 收回上一轮的 k6；控制面发现分片 404 立即判失败，不再干等 |
+| 跑前预检 | ✅ | 编译 + 目标守卫 + 逐个接口真打一次 + 容量，几百毫秒回答「这次能不能跑」 |
 | 出站管控（nftables 白名单 / DNS 锁定） | ⏳ | 设计见文档 §7 与 §20.5，需 root，属压测机镜像 |
 
 ## 目录
@@ -117,8 +118,10 @@ curl -X POST localhost:8080/api/v1/runs -d '{
 CI 里跑一次并卡阈值：
 
 ```bash
+# 先用几百毫秒确认「能跑」，再花几分钟压
+./bin/k6p preflight -f docs/examples/order-flow.json --base-url https://staging.example.com
 ./bin/k6p run -f docs/examples/order-flow.json -shards 4 --base-url https://staging.example.com
-# 退出码：0 达标 / 1 未达标 / 2 执行异常
+# 退出码：0 达标 / 1 未达标 / 2 执行异常（preflight 只有 0 能跑 / 1 不能跑）
 ```
 
 接入 AI（OpenAI 兼容接口，任何兼容网关都行）：
@@ -371,6 +374,37 @@ recovered 2 leftover shard(s): stopped=2 gone=0
 还有一处更隐蔽的误导：一个请求都没打出去时，`0 < 1000` 恒真，阈值复算会显示「全部通过」。
 没有样本现在标「无数据」，不算通过——没测过和测过没达标是两件事。
 
+## 发起之前先问一句「能不能跑」
+
+一次 2 小时的压测在第 3 秒因为路径写错、服务没起、机器不够而失败，代价不是那 3 秒，
+而是人已经等在那儿的时间。所以有 `preflight`：
+
+```bash
+k6p preflight -f spec.json
+# 预检 订单主链路 · 能跑，但先看一眼（53ms）
+#   pass   spec.valid        结构校验通过
+#   pass   spec.compile      脚本编译通过 · d308b497b7a8
+#   pass   target.guard      目标地址允许发起
+#   pass   probe GET /orders 返回 200（53ms）
+#   warn   probe POST /pay   返回 502（12ms）
+#                             → 服务端已经出错。现在压它只会把错误率顶上去
+#   warn   capacity          没有注册的压测机，只能在本机执行
+```
+
+四项检查，按「越早失败越省事」的顺序排：
+
+1. **spec 校验与编译**：过不了就没必要往下走；
+2. **目标守卫**：云元数据地址、非 local 回环、生产域名不带审批——这些发起时也会被拒，提前说；
+3. **逐个接口真打一次**（每个接口最多一次、3 秒超时、上限 12 个）：连不上判 `fail`，
+   4xx/5xx 判 `warn`——服务已经在报错不该拦住执行（压测可能正是要看这个），但必须让人先知道；
+4. **容量**：VU 数超过压测机能力时提前说，否则报告会拿压测机自己的瓶颈去解释被测系统。
+
+控制台场景编辑页的「跑前预检」用的是编辑器里的当前内容，不要求先保存；接口是
+`POST /api/v1/preflight`，`scenarioId` 与 `spec` 二选一。
+
+预检只回答「能不能开始」，不判断系统好坏。它不模拟真实压力，也不替阈值做决定——
+那是压测本身的事。
+
 ## 没有 k6 时怎么验证链路
 
 `hack/mockk6` 是一个假 k6，只实现编排器用到的 `version`、`run --address/--paused`
@@ -395,6 +429,7 @@ DELETE /api/v1/scenarios/{id}
 POST   /api/v1/scenarios/{id}/compile
 POST   /api/v1/validate             校验未保存的 TestSpec
 POST   /api/v1/compile              只编译不落库
+POST   /api/v1/preflight            跑前预检（scenarioId 或 spec 二选一）
 POST   /api/v1/runs                 发起执行
 GET    /api/v1/runs                 执行列表
 GET    /api/v1/runs/{id}            执行详情（含分片）
@@ -419,7 +454,7 @@ GET    /v1/jobs                     Agent 侧：本机当前挂着哪些分片�
 
 ## 文档
 
-- [设计方案（完整，25 章）](docs/k6-platform-design.md)
+- [设计方案（完整，26 章）](docs/k6-platform-design.md)
 - [TestSpec JSON Schema](docs/specs/test-spec-schema.json)
 - [示例场景](docs/examples/order-flow.json)
 

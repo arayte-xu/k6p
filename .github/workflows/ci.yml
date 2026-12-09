@@ -53,6 +53,12 @@ jobs:
           (cd /tmp/site && python3 -m http.server 18080 &) 
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:18080/ >/dev/null && break; sleep 0.5; done
 
+      - name: 跑前预检应判定可跑
+        run: |
+          ./bin/k6p preflight -f docs/examples/local-smoke.json -json | tee /tmp/preflight.json
+          grep -q '"verdict":"pass"' /tmp/preflight.json
+          grep -q '"name":"probe GET /","level":"pass"' /tmp/preflight.json
+
       - name: 跑一次压测，结论应为达标
         run: |
           ./bin/k6p run -f docs/examples/local-smoke.json -shards 2 --timeout 5m -html /tmp/report.html

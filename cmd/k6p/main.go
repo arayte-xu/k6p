@@ -20,6 +20,7 @@ import (
 	"github.com/arayte-xu/k6p/internal/compiler"
 	"github.com/arayte-xu/k6p/internal/engine"
 	"github.com/arayte-xu/k6p/internal/policy"
+	"github.com/arayte-xu/k6p/internal/preflight"
 	"github.com/arayte-xu/k6p/internal/report"
 	"github.com/arayte-xu/k6p/internal/store"
 	"github.com/arayte-xu/k6p/pkg/model"
@@ -38,6 +39,8 @@ func main() {
 		os.Exit(cmdRun(os.Args[2:]))
 	case "validate":
 		os.Exit(cmdValidate(os.Args[2:]))
+	case "preflight":
+		os.Exit(cmdPreflight(os.Args[2:]))
 	case "compile":
 		os.Exit(cmdCompile(os.Args[2:]))
 	case "version", "-v", "--version":
@@ -56,8 +59,14 @@ func usage() {
 
 用法:
   k6p validate -f <spec.json>              校验场景，不执行
+  k6p preflight -f <spec.json> [选项]      跑前预检：编译 + 目标守卫 + 逐个接口试探 + 容量
   k6p compile  -f <spec.json> [-o out.js]  只编译出 k6 脚本
   k6p run      -f <spec.json> [选项]       执行一次压测
+
+preflight 选项:
+  -base-url string   覆盖 target.baseUrl（baseUrl 写成 ${env.NAME} 时必填，否则跳过探测）
+  -json              以 JSON 输出，便于脚本消费
+  -timeout duration  单个接口的探测超时（默认 3s）
 
 run 选项:
   -shards int        分片数（默认 1）
@@ -112,6 +121,65 @@ func cmdValidate(args []string) int {
 	fmt.Printf("脚本 sha256 %s\n", res.Hash[:12])
 	fmt.Printf("单分片目标  %d VUs / %d RPS / %s\n", plan.TotalVUs, plan.TotalRPS, time.Duration(plan.DurationMs)*time.Millisecond)
 	return 0
+}
+
+// cmdPreflight 在真正压之前把该问的问完。退出码和 run 保持一致的口径：
+// 0 能跑（含 warn）/ 1 不能跑。
+func cmdPreflight(args []string) int {
+	fs := flag.NewFlagSet("preflight", flag.ExitOnError)
+	file := fs.String("f", "", "TestSpec 文件")
+	baseURL := fs.String("base-url", "", "覆盖 target.baseUrl")
+	asJSON := fs.Bool("json", false, "输出 JSON")
+	timeout := fs.Duration("timeout", 3*time.Second, "单个接口的探测超时")
+	_ = fs.Parse(args)
+
+	if *file == "" {
+		fmt.Fprintln(os.Stderr, "缺少 -f")
+		return 2
+	}
+	spec, err := loadSpec(*file)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 2
+	}
+
+	res := preflight.Run(context.Background(), spec, preflight.Options{
+		Timeout:      *timeout,
+		BaseURL:      *baseURL,
+		SkipCapacity: true, // CLI 就是在本机跑，没有压测机不是问题
+	})
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("预检 %s · %s（%dms）\n\n", spec.Name, verdictLabel(res.Verdict), res.ElapsedMS)
+		for _, c := range res.Checks {
+			fmt.Printf("  %-6s %-22s %s\n", c.Level, c.Name, c.Detail)
+			if c.Hint != "" {
+				fmt.Printf("         %-22s → %s\n", "", c.Hint)
+			}
+		}
+		if res.BaseURL != "" {
+			fmt.Printf("\n探测地址 %s\n", res.BaseURL)
+		}
+	}
+
+	if res.Verdict == preflight.LevelFail {
+		return 1
+	}
+	return 0
+}
+
+func verdictLabel(v string) string {
+	switch v {
+	case preflight.LevelFail:
+		return "不能跑"
+	case preflight.LevelWarn:
+		return "能跑，但有几处要先看一眼"
+	default:
+		return "可以发起"
+	}
 }
 
 func cmdCompile(args []string) int {

@@ -82,6 +82,14 @@ func main() {
 		}
 	}
 
+	// 采样 WAL 重放：上一次如果是硬杀，最后几个采样点还停在 work/<run>/samples.wal。
+	// 补进去之后 timeline 与 soak 判据才是完整的；重放本身是幂等 upsert，跑多少遍都行。
+	if n, runs, err := engine.ReplaySampleWALs(ctx, st, *workDir); err != nil {
+		log.Warn("samples wal replay", "err", err, "points", n)
+	} else if n > 0 {
+		log.Info("samples wal replay", "points", n, "runs", len(runs))
+	}
+
 	// default 必须先存在：它是所有没指定项目的场景与执行的归属。
 	if err := st.EnsureProject(ctx, store.DefaultProjectID); err != nil {
 		log.Warn("ensure default project", "err", err)

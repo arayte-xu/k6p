@@ -884,3 +884,90 @@ jobs:
 
           kill "$MN_PID" "$MW_PID" "$MEAS2_PID" "$MEAS_SITE" || true
           echo "measured demand e2e ok"
+      - name: 采样点先落盘，再落库
+        run: |
+          # 采样 2 秒一跳，一直是直接写 SQLite。SQLite 只有一个写者，同一时刻还在写
+          # 心跳、执行状态、审计——写锁一冲突，那一点就静默丢了，timeline 上多个洞。
+          # 现在：追加写本机 WAL → 每 5 秒批量落库 → 硬杀留下的尾巴由下次启动重放。
+          #
+          # 这一步造不出「锁冲突」，但能测更要紧的那半：进程被干掉时，那些还没落库的
+          # 点是不是真的留在了磁盘上，重启后是不是真的回来了。
+          mkdir -p /tmp/k6p-wal/site
+          echo "wal ok" > /tmp/k6p-wal/site/index.html
+          python3 -m http.server 18090 --directory /tmp/k6p-wal/site > /tmp/wal-site.log 2>&1 &
+          WAL_SITE=$!
+          for i in $(seq 1 20); do curl -sf http://127.0.0.1:18090/index.html >/dev/null && break; sleep 0.5; done
+
+          rm -rf /tmp/runs-wal /tmp/k6p-wal.db
+          ./bin/k6p-server -addr :18114 -db /tmp/k6p-wal.db -work /tmp/runs-wal -max-shards 4 \
+              > /tmp/wal-server.log 2>&1 &
+          WAL_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18114/healthz >/dev/null && break; sleep 0.5; done
+
+          jq -n '{version:1,name:"WAL 采样",target:{baseUrl:"http://127.0.0.1:18090",env:"local"},
+                  load:{model:"constant-vus",vus:2,duration:"20s"},
+                  flow:[{id:"idx",method:"GET",path:"/index.html",checks:[{name:"返回 200",expr:"r.status === 200"}]}],
+                  slo:{p95:500,errorRate:0.01}}' > /tmp/wal-spec.json
+          jq -n --slurpfile s /tmp/wal-spec.json '{name:"WAL 采样", spec:$s[0]}' > /tmp/wal-scn.json
+          curl -sf -X POST -H 'Content-Type: application/json' --data-binary @/tmp/wal-scn.json \
+               http://127.0.0.1:18114/api/v1/scenarios > /tmp/wal-scn.out || {
+            echo "::error::建场景失败"; cat /tmp/wal-scn.out; exit 1; }
+          SCN=$(jq -r '.ID // .id' /tmp/wal-scn.out)
+
+          RID=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                -d "{\"scenarioId\":\"$SCN\",\"shards\":2}" \
+                http://127.0.0.1:18114/api/v1/runs | jq -r '.ID // .id')
+          WALF=/tmp/runs-wal/$RID/samples.wal
+          echo "run=$RID wal=$WALF"
+
+          # 等到 WAL 里真的压着东西。落库是 5 秒一批，所以「非空」这个窗口足够宽。
+          for i in $(seq 1 60); do test -s "$WALF" && break; sleep 0.2; done
+          test -s "$WALF" || { echo "::error::采样点没有先落 WAL"; ls -R /tmp/runs-wal | head -20; exit 1; }
+          PENDING=$(wc -l < "$WALF")
+          echo "unflushed lines at kill=$PENDING"
+          test "$PENDING" -ge 4 || { echo "::error::WAL 里应至少有 1 跳的点（4 条序列），实际 $PENDING 行"; exit 1; }
+
+          # 硬杀：不给收尾机会，这些点只能靠文件活着。
+          kill -9 "$WAL_PID" || true
+          sleep 1
+          curl -sf http://127.0.0.1:18114/healthz >/dev/null && { echo "::error::进程没被杀死"; exit 1; }
+          test -s "$WALF" || { echo "::error::硬杀之后 WAL 不该消失"; exit 1; }
+
+          ./bin/k6p-server -addr :18114 -db /tmp/k6p-wal.db -work /tmp/runs-wal -max-shards 4 \
+              > /tmp/wal-server2.log 2>&1 &
+          WAL2_PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:18114/healthz >/dev/null && break; sleep 0.5; done
+
+          grep -q 'samples wal replay' /tmp/wal-server2.log || {
+            echo "::error::重启后没有重放 WAL"; grep -i 'wal' /tmp/wal-server2.log; exit 1; }
+          RP=$(sed -n 's/.*samples wal replay.*points=\([0-9]*\).*/\1/p' /tmp/wal-server2.log | head -1)
+          echo "replayed points=$RP (left in file: $PENDING lines)"
+          test -n "$RP" && test "$RP" -ge 4 || { echo "::error::重放点数不对（$RP）"; exit 1; }
+          test ! -s "$WALF" || { echo "::error::重放成功后 WAL 应被清空"; exit 1; }
+
+          # 重放的点必须真的进了时间线：一跳 4 条序列，点数应该是重放点数 / 4。
+          TP=$(curl -sf "http://127.0.0.1:18114/api/v1/runs/$RID/timeline" | jq '.points | length')
+          echo "timeline points after replay=$TP"
+          test "$TP" = "$((RP / 4))" || {
+            echo "::error::时间线点数（$TP）与重放点数（$RP）对不上"; exit 1; }
+
+          # 正常跑完的一场：收尾要 flush 干净，WAL 留空文件，时间线不缺跳。
+          RID2=$(curl -sf -X POST -H 'Content-Type: application/json' \
+                 -d "{\"scenarioId\":\"$SCN\",\"shards\":2}" \
+                 http://127.0.0.1:18114/api/v1/runs | jq -r '.ID // .id')
+          for i in $(seq 1 120); do
+            curl -sf "http://127.0.0.1:18114/api/v1/runs/$RID2" > /tmp/wal-run2.json
+            ST=$(jq -r '.run.Status' /tmp/wal-run2.json)
+            case "$ST" in completed|failed|canceled) break;; esac
+            sleep 1
+          done
+          test "$ST" = "completed" || { echo "::error::第二场没跑完（$ST）"; jq -c '.run.Error' /tmp/wal-run2.json; exit 1; }
+          grep -q "samples flushed at finish run=$RID2" /tmp/wal-server2.log || {
+            echo "::error::收尾时没有 flush 采样 WAL"; grep 'samples' /tmp/wal-server2.log | tail -5; exit 1; }
+          test ! -s "/tmp/runs-wal/$RID2/samples.wal" || { echo "::error::跑完之后 WAL 应为空"; exit 1; }
+          TP2=$(curl -sf "http://127.0.0.1:18114/api/v1/runs/$RID2/timeline" | jq '.points | length')
+          echo "timeline points of finished run=$TP2"
+          test "$TP2" -ge 3 || { echo "::error::正常跑完的执行时间线点数太少（$TP2）"; exit 1; }
+
+          kill "$WAL2_PID" "$WAL_SITE" || true
+          echo "samples wal e2e ok"

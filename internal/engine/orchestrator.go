@@ -41,6 +41,12 @@ type Orchestrator struct {
 	// onFinish 在每次执行进入终态后回调，用来做通知一类的副作用。
 	// 放在这里是因为只有编排器知道"这一轮真的结束了"，包括失败与超时。
 	onFinish func(ctx context.Context, runID string)
+
+	// walMu 保护 wals / walFlush：每个进行中的执行一个 WAL 文件与上次落库时间。
+	// 采样循环只 append，真正写库按 flushEvery 节流。
+	walMu    sync.Mutex
+	wals     map[string]*SampleWAL
+	walFlush map[string]time.Time
 }
 
 type activeRun struct {
@@ -420,7 +426,10 @@ func (o *Orchestrator) execute(parent context.Context, run *store.Run, shardCoun
 	// 7. 盯盘。
 	results, abortReason := o.watch(ctx, run, handles, shards)
 
-	// 8. 收尾聚合。
+	// 8. 收尾前把采样 WAL 里剩下的点落库：报告一生成就要能读到完整曲线。
+	o.closeWAL(ctx, run.ID)
+
+	// 9. 收尾聚合。
 	o.collect(ctx, run, shards, results, startFails, abortReason)
 }
 
@@ -482,10 +491,18 @@ func (o *Orchestrator) unpauseTogether(ctx context.Context, handles []ShardHandl
 	return nil
 }
 
-// recordClientSample 把实时快照写进时间线。
+// flushEvery 是采样点从本机文件落进 SQLite 的间隔。
 //
-// 常开：一次 30 分钟的执行也才 900 个点 × 4 条序列，SQLite 毫无压力，
-// 但换来的是 soak 判据（后段比前段慢多少）和「没有 Prometheus 时也有客户端基线」。
+// 5 秒是刻意的：采样本身 2 秒一跳，如果每跳都写库，就等于把 SQLite 的写锁
+// 和心跳、状态更新放在同一个 2 秒节拍上抢；5 秒一批则一批 10~12 个点，
+// 一次事务写完，锁冲突窗口小一个数量级。代价是进程被硬杀时最多丢 5 秒的点，
+// 而这 5 秒在重启后由 WAL 重放补回来。
+const flushEvery = 5 * time.Second
+
+// recordClientSample 把实时快照先追加进 WAL，再按 flushEvery 批量落库。
+//
+// 常开：一次 30 分钟的执行也才 900 个点 × 4 条序列，换来的是 soak 判据
+// （后段比前段慢多少）和「没有 Prometheus 时也有客户端基线」。
 func (o *Orchestrator) recordClientSample(ctx context.Context, runID string, snap *liveSnapshot) {
 	ts := snap.At.UnixMilli()
 	pts := []store.Sample{
@@ -494,9 +511,76 @@ func (o *Orchestrator) recordClientSample(ctx context.Context, runID string, sna
 		{RunID: runID, Series: store.SeriesClientErrorRate, TsMs: ts, Value: snap.ErrorRate, Unit: "ratio"},
 		{RunID: runID, Series: store.SeriesClientVUs, TsMs: ts, Value: float64(snap.VUs), Unit: "vu"},
 	}
-	if err := o.store.AddSamples(ctx, pts); err != nil {
-		o.log().Warn("engine: persist client samples", "run", runID, "err", err)
+
+	w := o.walFor(runID)
+	if w == nil {
+		// 连 WAL 都开不了（磁盘满/权限）时才退回直写，别让采样彻底断掉。
+		if err := o.store.AddSamples(ctx, pts); err != nil {
+			o.log().Warn("engine: persist client samples", "run", runID, "err", err)
+		}
+		return
 	}
+	if err := w.Append(pts); err != nil {
+		o.log().Warn("engine: append samples wal", "run", runID, "err", err)
+	}
+
+	o.walMu.Lock()
+	last := o.walFlush[runID]
+	due := time.Since(last) >= flushEvery
+	if due {
+		o.walFlush[runID] = time.Now()
+	}
+	o.walMu.Unlock()
+	if !due {
+		return
+	}
+	if n, err := w.Flush(ctx, o.store, runID); err != nil {
+		// 失败不推进偏移，下一个 5 秒重来；点还在文件里，不会丢。
+		o.log().Warn("engine: flush samples wal", "run", runID, "err", err)
+	} else if n > 0 {
+		o.log().Debug("engine: samples flushed", "run", runID, "points", n)
+	}
+}
+
+// walFor 拿到（或在首次采样时创建）某次执行的 WAL。
+func (o *Orchestrator) walFor(runID string) *SampleWAL {
+	o.walMu.Lock()
+	defer o.walMu.Unlock()
+	if o.wals == nil {
+		o.wals = map[string]*SampleWAL{}
+		o.walFlush = map[string]time.Time{}
+	}
+	if w, ok := o.wals[runID]; ok {
+		return w
+	}
+	w, err := OpenSampleWAL(o.workDir, runID)
+	if err != nil {
+		o.log().Warn("engine: open samples wal", "run", runID, "err", err)
+		return nil
+	}
+	o.wals[runID] = w
+	o.walFlush[runID] = time.Now()
+	return w
+}
+
+// closeWAL 在收尾时把剩下的点落库并关文件。
+//
+// 落库失败也不删文件：下次启动 ReplaySampleWALs 会把它补进去。
+func (o *Orchestrator) closeWAL(ctx context.Context, runID string) {
+	o.walMu.Lock()
+	w, ok := o.wals[runID]
+	delete(o.wals, runID)
+	delete(o.walFlush, runID)
+	o.walMu.Unlock()
+	if !ok || w == nil {
+		return
+	}
+	if n, err := w.Flush(ctx, o.store, runID); err != nil {
+		o.log().Warn("engine: final samples flush", "run", runID, "err", err)
+	} else if n > 0 {
+		o.log().Info("engine: samples flushed at finish", "run", runID, "points", n)
+	}
+	_ = w.Close()
 }
 
 func (o *Orchestrator) log() *slog.Logger {

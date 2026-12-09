@@ -1063,17 +1063,19 @@ jobs:
           QPID=$!
           for i in $(seq 1 40); do curl -sf http://127.0.0.1:18118/healthz >/dev/null && break; sleep 0.5; done
 
-          mkscen() {  # $1=名字 $2=duration
-            jq -n --arg n "$1" --arg d "$2" '{version:1,name:$n,
+          mkscen() {  # $1=名字 $2=duration $3=vus
+            jq -n --arg n "$1" --arg d "$2" --argjson v "$3" '{version:1,name:$n,
               target:{baseUrl:"http://127.0.0.1:18118",env:"local"},
-              load:{model:"constant-vus",vus:1,duration:$d},
+              load:{model:"constant-vus",vus:$v,duration:$d},
               flow:[{id:"h",method:"GET",path:"/healthz"}]}' > /tmp/qspec.json
             jq -n --slurpfile s /tmp/qspec.json --arg n "$1" '{name:$n, spec:$s[0]}' \
               | curl -sf -X POST http://127.0.0.1:18118/api/v1/scenarios \
                   -H 'Content-Type: application/json' -d @- | jq -r '.ID'
           }
-          LONG_SCN=$(mkscen 长跑 30s)
-          SHORT_SCN=$(mkscen 短跑 4s)
+          LONG_SCN=$(mkscen 长跑 30s 1)
+          # 短跑给 2 个 VU：分片数会被 VU 数夹住（2 VU 最多 2 片），
+          # 否则「按当初要的分片数起」这条断言测的其实是夹取逻辑。
+          SHORT_SCN=$(mkscen 短跑 4s 2)
           test -n "$LONG_SCN" -a "$LONG_SCN" != "null" || { echo "::error::场景没建出来"; exit 1; }
 
           # 1) 先让唯一槽位被占住
@@ -1149,8 +1151,13 @@ jobs:
           echo "queue picked up: run=$Q2 status=$ST"
           test "$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.run.Error // .error')" = "" || {
             echo "::error::轮到之后不该还留着排队原因"; exit 1; }
-          test "$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.shards | length')" = "2" || {
-            echo "::error::轮到后应按当初要的 2 个分片起"; exit 1; }
+          NSH=""
+          for i in $(seq 1 20); do
+            NSH=$(curl -sf "http://127.0.0.1:18118/api/v1/runs/$Q2" | jq -r '.shards | length')
+            [ "$NSH" = "2" ] && break
+            sleep 0.5
+          done
+          test "$NSH" = "2" || { echo "::error::轮到后应按当初要的 2 个分片起，得到 $NSH"; exit 1; }
 
           # 6) 排队中的执行可以直接退出队列，之后不会被拉起来
           CODE=$(curl -s -o /tmp/q5.json -w '%{http_code}' -X POST http://127.0.0.1:18118/api/v1/runs \

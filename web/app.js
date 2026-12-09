@@ -106,6 +106,30 @@ function timeAgo(iso) {
   return Math.floor(s / 86400) + ' 天前';
 }
 
+// queuePanel 是排队中的执行该看的东西：排在哪儿、被什么挡住、等了多久、还剩多久。
+// 这时候画曲线、列分片都是空的，只会让人以为「跑了但没数据」。
+function queuePanel(data) {
+  const q = data.queue || {};
+  const pos = q.position === 1
+    ? '队头，下一棒就是它'
+    : `第 ${q.position} 位，前面还有 ${q.ahead} 个`;
+  const planned = [
+    `计划 ${data.run.PlannedVUs || 0} VU`,
+    `${data.run.Shards || 0} 个分片`,
+    `发起人 ${data.run.Actor || 'anonymous'}`,
+  ].join(' · ');
+  return `<div class="card" style="margin-bottom:16px;border-color:#5a4a2a">
+    <h3>排队中 · ${esc(pos)}</h3>
+    <div class="row">
+      <span>占着槽位：<b>${esc(q.blocked || '-')}</b></span>
+      <span class="muted">已等 ${waitText(q.waitedSec)}</span>
+      ${q.maxWaitSec ? `<span class="muted">最多等 ${waitText(q.maxWaitSec)}</span>` : '<span class="muted">不限等待时长</span>'}
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:8px">${esc(planned)}</div>
+    <div class="muted" style="font-size:12px;margin-top:4px">每 ${q.tickSec} 秒看一次槽位，一空就自动开始，按上面写的分片数起。不想等就点右上角「退出队列」。</div>
+  </div>`;
+}
+
 // waitText 把秒数说成「1 分 20 秒」这种读得出来的样子。
 function waitText(sec) {
   const n = Math.max(0, Math.round(sec || 0));
@@ -945,21 +969,13 @@ async function renderRunDetail(id) {
         <button class="btn danger" id="stop">${data.queue ? '退出队列' : '停止'}</button>
       </div>
     </div>
-    ${data.queue ? `<div class="card" style="margin-bottom:16px;border-color:#5a4a2a">
-      <h3>排队中 · 第 ${data.queue.position} 位</h3>
-      <div class="row">
-        <span class="muted">前面还有 <b>${data.queue.ahead}</b> 个在排队</span>
-        <span class="muted">占着槽位：${esc(data.queue.blocked)}</span>
-        <span class="muted">已等 ${waitText(data.queue.waitedSec)}</span>
-        ${data.queue.maxWaitSec ? `<span class="muted">最多等 ${waitText(data.queue.maxWaitSec)}</span>` : ''}
-      </div>
-      <div class="muted" style="font-size:12px;margin-top:6px">每 ${data.queue.tickSec} 秒看一次槽位；一空就自动开始。不想等就点右上角「退出队列」。</div>
-    </div>` : ''}
+    ${data.queue ? queuePanel(data) : ''}
     ${data.run.Error && !data.queue ? `<div class="card" style="margin-bottom:16px;border-color:#5a2a2a">
       <h3>为什么是这个状态</h3>
       <div class="mono" style="font-size:12px;color:#ff9c9c;white-space:pre-wrap">${esc(data.run.Error)}</div>
     </div>` : ''}
 
+    ${data.queue ? '' : `
     <div class="grid cols-4" style="margin-bottom:16px">
       <div class="card"><h3>RPS</h3><div class="kpi" id="kpi-rps">-</div></div>
       <div class="card"><h3>VUs</h3><div class="kpi" id="kpi-vus">-</div></div>
@@ -984,7 +1000,7 @@ async function renderRunDetail(id) {
       </div>
     </div>
 
-    <div id="report" style="margin-top:16px"></div>
+    <div id="report" style="margin-top:16px"></div>`}
   `;
 
   renderShards(data.shards || []);
